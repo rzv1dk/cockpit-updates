@@ -36,6 +36,10 @@ jobs:
           node tests/settings.test.js
           sudo python3 tests/install-all.test.py
           sudo python3 tests/pages.test.py
+      - name: Browser tests
+        run: |
+          pip install --quiet playwright
+          python3 tests/ui/ui.test.py
       - name: Build release archive
         shell: bash
         run: |

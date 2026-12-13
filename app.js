@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.2.9";
+const VERSION = "0.2.10";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -41,6 +41,8 @@ function icon(name) {
 }
 const iconBtn = (name, label, action) =>
     h("button", { class: "btn iconbtn", type: "button", title: label, "aria-label": label, onclick: action }, icon(name));
+/* An invisible stand-in the size of a button, keeping a column of buttons lined up. */
+const slot = label => h("span", { class: "btn slot", "aria-hidden": "true" }, label);
 const button = (label, action, opts = {}) => h("button", {
     class: `btn ${opts.kind || ""}`, type: "button", onclick: action, disabled: opts.disabled,
 }, label);
@@ -587,15 +589,15 @@ function cockpitPagesPanel() {
                 h("td", {}, h("div", { class: "name" }, page.labels.join(", ")),
                     page.disabled ? badge("Disabled", "warn") : null),
                 h("td", {}, h("div", {}, page.name), h("div", { class: "sub" }, page.path)),
-                h("td", {}, PAGE_SOURCES[page.kind](page)),
+                h("td", {}, PAGE_SOURCES[page.kind](page),
+                    page.kind === "core" ? h("div", { class: "core-page", title: `Removing it would mean removing ${page.owner}, which Cockpit needs to run.` },
+                        badge("Built-in", "info"), h("span", { class: "sub" }, "Can't be removed separately")) : null),
+                // Two fixed slots, so Disable/Enable and Remove line up from row to row.
                 h("td", { class: "act" }, h("div", { class: "row-actions" },
-                    page.canDisable === false ? null
+                    page.canDisable === false ? slot("Disable")
                         : button(state.pageRemoving === page.name ? "Working…" : page.disabled ? "Enable" : "Disable",
                             () => void toggleCockpitPage(page), { kind: page.disabled ? "primary" : "", disabled: busy }),
-                    page.kind === "core"
-                        ? h("div", { class: "core-page", title: `Removing it would mean removing ${page.owner}, which Cockpit needs to run.` },
-                            badge("Built-in", "info"),
-                            h("div", { class: "sub" }, "Can't be removed separately"))
+                    page.kind === "core" ? slot("Remove")
                         : button("Remove", () => void removeCockpitPage(page), { kind: "danger", disabled: busy }))))))),
         h("div", { class: "panel-body" }, h("p", { class: "help" },
             "Disable hides a page from Cockpit for every account without deleting anything; Enable brings it back. Remove deletes it: pages from an Ubuntu package are removed with apt after showing what it will remove. Built-in pages can be disabled but not removed, and Overview and Settings always stay enabled.")));
@@ -734,13 +736,13 @@ function pluginsPage() {
             !state.plugins && !state.pluginsError ? h("div", { class: "panel-body" }, "Loading…")
                 : h("table", { class: "grid" },
                     h("thead", {}, h("tr", {}, h("th", {}, "Plugin"), h("th", {}, "Installed"), h("th", {}, "Latest"), h("th", {}, ""))),
-                    h("tbody", {}, list.map(row)))),
+                    h("tbody", {}, list.map(row))),
+            h("div", { class: "panel-body" }, h("p", { class: "help" }, "Install, Update, Update all and Remove run the installer as an administrator, and every run's output is kept in Logs: it installs each plugin's latest release, or its main branch when that is newer, keeps settings and data, and moves aside older per-account copies that would hide a system-wide install. Remove keeps settings and data too. Release checksums come from the same repository as the release, so they are not independent signatures: only update from repositories you trust."))),
         cockpitPagesPanel(),
         otherPluginsPanel(),
         state.plugins && !canInstall
             ? banner("info", "To update plugins from this page, run the installer once on the server: curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user YOUR-NAME. It installs the Update all helper at ", SYS.INSTALL_ALL, ".") : null,
-        state.admin !== true && canInstall ? banner("warn", "Turn on administrative access in Cockpit's top bar to install updates.") : null,
-        h("p", { class: "help" }, "Install, Update, Update all and Remove run the installer as an administrator, and every run's output is kept in Logs: it installs each plugin's latest release, or its main branch when that is newer, keeps settings and data, and moves aside older per-account copies that would hide a system-wide install. Remove keeps settings and data too. Release checksums come from the same repository as the release, so they are not independent signatures: only update from repositories you trust.")];
+        state.admin !== true && canInstall ? banner("warn", "Turn on administrative access in Cockpit's top bar to install updates.") : null];
 }
 
 const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, plugins: pluginsPage, settings: settingsPage };
