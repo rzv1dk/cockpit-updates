@@ -3,10 +3,10 @@
     "requires": {
         "cockpit": "300"
     },
-    "tools": {
+    "menu": {
         "index": {
             "label": "Settings",
-            "order": 33,
+            "order": 95,
             "keywords": [
                 {
                     "matches": [
