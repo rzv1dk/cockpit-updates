@@ -350,7 +350,7 @@ from_source() { # plugin source-folder version
             stage_files "$2" "$TMP/cloud-sync-stage" app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
         settings)
-            stage_files "$2" "$TMP/settings-stage" app.js system.js app.css index.html manifest.json README.md VERSION updater.py cockpit-settings-runner || return 1
+            stage_files "$2" "$TMP/settings-stage" app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
             finish_settings "$TMP/settings-stage" ;;
         tailscale)
             stage_files "$2" "$TMP/tailscale-stage" app.js ts.js app.css index.html manifest.json README.md VERSION LICENSE || return 1

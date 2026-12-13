@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-here = Path(__file__).resolve().parent
+here = Path(__file__).resolve().parents[1]
 script = here / "install-all.sh"
 assert os.geteuid() == 0, "run as root, in a disposable environment"
 USER = "ia-test-user"

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-m = importlib.machinery.SourceFileLoader("cockpit_settings_test", str(Path(__file__).with_name("cockpit-settings-runner"))).load_module()
+m = importlib.machinery.SourceFileLoader("cockpit_settings_test", str(Path(__file__).resolve().parents[1] / "cockpit-settings-runner")).load_module()
 
 with tempfile.TemporaryDirectory(prefix="cockpit-settings-test-") as folder:
     root = Path(folder)

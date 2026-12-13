@@ -11,7 +11,6 @@ Settings (called System before version 0.2.7) is a local Cockpit plugin for Debi
 - Run operations through a root-owned helper, serialize this plugin's jobs, capture logs, and clear its completed logs and history after confirmation. Logs may contain sensitive repository URLs and are readable only by administrators.
 - Show warnings when `apt-daily-upgrade.timer` is active, or when another site patch job described in `/etc/cockpit-settings/other-patcher.json` is active. That optional file names the job and its systemd timer and service, for example `{"name": "Nightly patch script", "timer": "nightly-patch.timer", "service": "nightly-patch.service", "lock": "/run/lock/nightly-patch.lock"}`. When a `lock` is given, Settings jobs also take that lock, so one job may wait or fail while the other runs. The Settings plugin does not disable or change the other job, which may have its own reboot policy.
 - For Ubuntu, run an explicit preflight and then offer a separately confirmed one-click upgrade to the **next** release offered by `do-release-upgrade`. Debian package updates are supported, but one-click Debian distribution release upgrades are not implemented; they need the official interactive release procedure and review of APT sources. A kernel package upgrade is a routine APT upgrade, not necessarily a distribution release upgrade.
-- Check for a newer published GitHub release under Settings and, after confirmation, update the per-user interface and privileged helper. The updater validates `SHA256SUMS` over HTTPS and makes separate backups. These checksums are not independent signatures; only update if you trust the repository owner.
 - Select **Generate and download system extract** on the Overview page to save a private timestamped `.tar.gz` under `~/system-extracts/` as the logged-in account and start a browser download of the same file. **Download again** retries without generating another archive. Use **Saved extracts** to download earlier archives. Extract each archive to a separate directory and compare `configuration.json` with `diff -u`. The file includes package versions and selection, service enablement, mount targets/types, network addresses and routes, selected kernel settings, and available container limits. The archive also includes resource summaries and a bounded folder listing. It does not collect raw service configuration, repository credentials, mount options, or file data; migrate those separately where needed.
 
 - The sidebar opens on **Overview**, followed by **Updates** (Package Updates, Release Upgrade, Automatic Updates, Logs) and **System** (Plugins, Settings), as in Storage Console and Cloud Sync.
@@ -45,7 +44,11 @@ Options go after `--user yourname`: `--only media-manager,cloud-sync` or `--skip
 
 ## Local installation
 
-Use the in-app GitHub updater only when Cockpit is loading the signed-in user's copy, including a custom `XDG_DATA_HOME`. For a system-wide or custom installation, update the interface and root helper together using the original installation method. Settings links to the release downloads.
+Install, update and remove Settings like the other plugins: from **Plugins**, or with `install-all.sh` above. To install Settings on its own:
+
+```sh
+curl -fsSL https://github.com/rzv1dk/cockpit-settings/releases/latest/download/install.sh | sh
+```
 
 The plugin is installed per user at `~/.local/share/cockpit/cockpit-settings/`; its root-owned helper is `/usr/local/sbin/cockpit-settings-runner`. The helper stores logs and history in `/var/log/cockpit-settings`, preflight state in `/var/lib/cockpit-settings`, and operation locks in `/run/cockpit-settings`. All privileged actions require Cockpit administrative access. System extracts are written to the Cockpit user's own `~/system-extracts/` directory, owned by that user and readable only by them.
 
@@ -53,19 +56,15 @@ The helper and interface do not perform upgrades or enable a schedule merely by 
 
 The page performs a read-only APT simulation and an official network release-availability check when opened, then periodically refreshes those checks. These checks do not install packages or perform a distribution upgrade. The preflight separately refreshes APT indexes when explicitly requested.
 
-Keep the browser open during a GitHub update. The helper is updated first; if the interface update fails, a version-mismatch warning blocks package actions. You can retry the same release, or inspect the root helper backup in `/var/lib/cockpit-settings/backups` and the user interface backups in `~/.local/share/cockpit/cockpit-settings-backups`. Schedules, package state and logs are not intentionally modified by the updater.
+If the interface and helper versions ever differ, a warning blocks package actions until Settings is updated again from Plugins. The installer keeps the previous three interface copies in `~/.local/share/cockpit/cockpit-settings-backups`.
 
 ## Tests
 
-`python3 test-runner.py` and `node test-ui.js` use temporary directories and mocked commands. They do not install packages, modify real cron entries, perform release upgrades, create accounts or write extracts into a real user profile. These tests do not replace real-browser, cross-distribution or real release-upgrade testing.
+The tests are in `tests/`. `python3 tests/runner.test.py` and `node tests/settings.test.js` use temporary directories and mocked commands. They do not install packages, modify real cron entries, perform release upgrades, create accounts or write extracts into a real user profile. They don't replace real-browser, cross-distribution or real release-upgrade testing.
 
-`python3 test-updater.py` checks release archive validation, checksums, backup and rollback behavior using temporary paths and synthetic data. It must run as root in an isolated test environment to exercise root-owned helper checks; it does not access the real helper.
+`sudo python3 tests/install-all.test.py` runs `install-all.sh` against local test releases with a temporary account, including checksum, archive and planted-link refusals. `sudo python3 tests/pages.test.py` lists and removes Cockpit pages for real, including two tiny test packages it installs and removes with dpkg and apt. Both must run as root in a disposable environment.
 
-`sudo python3 test-install-all.py` runs `install-all.sh` against local test releases with a temporary account, including checksum, archive and planted-link refusals. It must run as root in a disposable environment.
-
-`sudo python3 test-pages.py` lists and removes Cockpit pages for real, including two tiny test packages it installs and removes with dpkg and apt. It must run as root in a disposable environment.
-
-`python3 test-release-bundle.py <archive> <SHA256SUMS>` validates a built release using both updater implementations without network access.
+GitHub Actions runs all of them on every push to `main` and on pull requests; a release is built only from a version tag.
 
 ## Verifying a release
 

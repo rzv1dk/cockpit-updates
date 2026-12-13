@@ -30,35 +30,6 @@ const SYS = (() => {
         }
         return 0;
     }
-    const installationScript = `active=$(LC_ALL=C cockpit-bridge --packages | sed -nE 's/^cockpit-settings[[:space:]]{2,}.*[[:space:]]{2,}(\\/.*)$/\\1/p') || exit 1
-data_home="\${XDG_DATA_HOME:-$HOME/.local/share}"
-case "$data_home" in /*) ;; *) data_home="$HOME/.local/share";; esac
-dest="$data_home/cockpit/cockpit-settings"
-`;
-    const installation = () => run(["sh", "-c", installationScript + `
-if [ -z "$active" ]; then echo unknown
-elif [ "$active" = "$dest" ] && [ "$(id -u)" != 0 ]; then echo user
-else echo manual
-fi`], false).then(out => out.trim(), () => "unknown");
-
-    async function updateFromGithub(tag) {
-        if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error("Invalid GitHub release tag.");
-        const command = `set -e
-${installationScript}
-[ "$active" = "$dest" ] && [ "$(id -u)" != 0 ] || { echo "Update the active installation using its original installation method." >&2; exit 1; }
-exec /usr/bin/python3 "$dest/updater.py" "$@"`;
-        const stage = JSON.parse(await run(["sh", "-c", command, "system-updater", "prepare", tag], false));
-        if (!/^stage-[A-Za-z0-9_]+$/.test(stage.stage || "") || stage.version !== tag.slice(1))
-            throw new Error("Invalid staged update.");
-        const helper = JSON.parse(await run([RUNNER, "self-update", tag]));
-        try {
-            const ui = JSON.parse(await run(["sh", "-c", command, "system-updater", "apply", tag, stage.stage], false));
-            if (ui.version !== tag.slice(1)) throw new Error("Installed interface version did not match.");
-            return { helper, ui };
-        } catch (e) {
-            throw new Error(`The helper may have been updated but the interface update failed: ${e.message}. Helper backup: ${helper.backup || "already at target version"}. Retry the update or inspect the backups.`);
-        }
-    }
     const log = id => {
         if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(id)) throw new Error("Invalid log ID.");
         return run([RUNNER, "log", id]);
@@ -134,7 +105,6 @@ exec /usr/bin/python3 "$dest/updater.py" "$@"`;
         process.stream(onOutput);
         return process;
     }
-    const MEDIA_UPDATER = "/usr/local/sbin/cockpit-media-manager-update";
     /* Lists installed Cockpit packages and reads each managed plugin's version. Read-only. */
     const PLUGINS_SCRIPT = `import json, os, re, subprocess, sys
 from pathlib import Path
@@ -165,19 +135,14 @@ def version(name, path):
     return text(p / "VERSION")
 names = sys.argv[1:]
 print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[n])} for n in names if n in found},
-                  "mediaUpdater": os.access("${MEDIA_UPDATER}", os.X_OK),
                   "installAll": os.access("${INSTALL_ALL}", os.X_OK)}))`;
     async function plugins() {
         const local = JSON.parse(await run(["python3", "-I", "-c", PLUGINS_SCRIPT, ...PLUGINS.map(p => p.id)], false));
         return {
-            mediaUpdater: local.mediaUpdater, installAll: Boolean(local.installAll),
+            installAll: Boolean(local.installAll),
             plugins: PLUGINS.map(p => ({ ...p, installed: Boolean(local.plugins[p.id]),
                 version: local.plugins[p.id]?.version || null, path: local.plugins[p.id]?.path || null })),
         };
-    }
-    async function updateMediaManager(version) {
-        if (!/^\d+\.\d+\.\d+$/.test(version || "")) throw new Error("Check for updates before installing one.");
-        return JSON.parse(await run([MEDIA_UPDATER, "install", version]));
     }
     const listExtracts = async () => JSON.parse(await run([RUNNER, "list-extracts"], false));
     const webRedirect = async action => {
@@ -197,7 +162,7 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
         const query = btoa(String.fromCharCode(...new TextEncoder().encode(options)));
         return `${new URL(cockpit.transport.uri(`channel/${cockpit.transport.csrf_token}`)).pathname}?${query}`;
     }
-    return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, updateFromGithub, log, clear, extract,
-        PLUGINS, plugins, updateMediaManager, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect, installation };
+    return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
+        PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
+        listExtracts, downloadUrl, schedule, start, webRedirect };
 })();

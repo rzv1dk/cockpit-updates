@@ -4,18 +4,14 @@ const downloads=[];
 class N{constructor(tag){this.tag=tag;this.children=[];this.events={};this.classList={toggle(){}}}append(...x){this.children.push(...x)}setAttribute(k,v){this[k]=v}addEventListener(k,v){this.events[k]=v}click(){downloads.push(this.download)}remove(){}}
 const doc={body:new N("body"),createElement:t=>new N(t),createTextNode:t=>String(t),addEventListener(){},querySelector(){return null}};
 const calls=[];
-let failApply=false;
 const cockpit={spawn:(args,opts)=>{
     args=Array.from(args);calls.push({args,opts});
-    if(args.includes("prepare"))return Promise.resolve('{"stage":"stage_unsafe"}');
-    if(args.includes("self-update"))return Promise.resolve('{"version":"0.1.2","backup":"/var/lib/cockpit-settings/backups/test","already":false}');
-    if(args.includes("apply"))return failApply?Promise.reject(new Error("simulated failure")):Promise.resolve('{"version":"0.1.2","backup":"/home/test/backups/test"}');
     if(["extract","configuration"].includes(args.at(-1)))return Promise.resolve('{"name":"system-extract-test.tar.gz","path":"/home/tester/system-extracts/system-extract-test.tar.gz","size":2048}');
     return Promise.resolve("{}");
 },user:()=>Promise.resolve({name:"tester"}),file:()=>({read:()=>Promise.resolve(new Uint8Array([1,2,3])),close(){}})};
 cockpit.transport={wait:fn=>fn(),host:"localhost",csrf_token:"test",uri:path=>`https://nas/cockpit/${path}`};
 const ctx=vm.createContext({cockpit,document:doc,Node:N,console,URL,TextEncoder,btoa,setTimeout:()=>0,clearTimeout(){}});
-vm.runInContext(fs.readFileSync(path.join(__dirname,"system.js"),"utf8")+"\n"+fs.readFileSync(path.join(__dirname,"app.js"),"utf8"),ctx);
+vm.runInContext(fs.readFileSync(path.join(__dirname,"..","system.js"),"utf8")+"\n"+fs.readFileSync(path.join(__dirname,"..","app.js"),"utf8"),ctx);
 const nodes=n=>Array.isArray(n)?n.flatMap(nodes):n instanceof N?[n,...n.children.flatMap(nodes)]:[];
 const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatMap(words):[String(n)];
 (async()=>{
@@ -31,29 +27,11 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert.strictEqual(calls.at(-1).args[0],"systemd-run");
     assert.strictEqual(calls.at(-1).args.at(-1),"update");
     assert.strictEqual(calls.at(-1).opts.superuser,"require");
-    await assert.rejects(SYS.updateFromGithub("bad-tag"),/Invalid/);
-    await assert.rejects(SYS.updateFromGithub("v0.1.2"),/Invalid staged update/);
-    // Python's tempfile stage names use a hyphen followed by random letters.
-    cockpit.spawn=(args,opts)=>{
-        args=Array.from(args);calls.push({args,opts});
-        if(args.includes("prepare"))return Promise.resolve('{"stage":"stage-abcd","version":"0.1.2"}');
-        if(args.includes("self-update"))return Promise.resolve('{"version":"0.1.2","backup":"/var/lib/cockpit-settings/backups/test","already":false}');
-        if(args.includes("apply"))return failApply?Promise.reject(new Error("simulated failure")):Promise.resolve('{"version":"0.1.2","backup":"/home/test/backups/test"}');
-        return Promise.resolve("{}");
-    };
-    calls.length=0;
-    await SYS.updateFromGithub("v0.1.2");
-    assert.strictEqual(calls.length,3);
-    assert.strictEqual(calls[0].opts.superuser,undefined);
-    assert.strictEqual(calls[1].opts.superuser,"require");
-    assert.strictEqual(calls[2].opts.superuser,undefined);
-    failApply=true;
-    await assert.rejects(SYS.updateFromGithub("v0.1.2"),/helper may have been updated/);
-    failApply=false;
+    assert.strictEqual(SYS.updateFromGithub,undefined,"Settings has no separate updater");
     let captured,started=[];
     ctx.capture=(...a)=>{captured=a};ctx.start=(...a)=>{started.push(a);return Promise.resolve()};
     vm.runInContext('modal=(...a)=>capture(...a); SYS.start=(...a)=>start(...a); refresh=async()=>{}; toast=()=>{}; render=()=>{};',ctx);
-    ctx.d={version:"0.2.8",os:{id:"ubuntu",version:"26.04",name:"Ubuntu",host:"test"},cron:"active",cronEnabled:"enabled",schedule:{enabled:false,time:"02:30"},preflight:{ready:true,fresh:true,target:"26.10",os:{version:"26.04",host:"test"},errors:[],warnings:[]},running:null,releaseTool:true};
+    ctx.d={version:"0.2.9",os:{id:"ubuntu",version:"26.04",name:"Ubuntu",host:"test"},cron:"active",cronEnabled:"enabled",schedule:{enabled:false,time:"02:30"},preflight:{ready:true,fresh:true,target:"26.10",os:{version:"26.04",host:"test"},errors:[],warnings:[]},running:null,releaseTool:true};
     let page=vm.runInContext("release(d)",ctx);
     let button=nodes(page).find(n=>n.tag==="button"&&words(n).includes("Start Ubuntu release upgrade"));
     assert(button&&!button.disabled);
@@ -82,14 +60,10 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert(words(page).some(x=>x.includes("1 package update"))&&words(page).includes("example")&&words(page).some(x=>x.includes("not upgraded")));
     page=vm.runInContext("releaseSummary()",ctx);
     assert(words(page).some(x=>x.includes("Release 13")));
-    vm.runInContext('state.github={tag:"v0.2.9"};state.installType="manual";d.running=null',ctx);
-    assert(!nodes(vm.runInContext("settingsPage(d)",ctx)).some(n=>n.tag==="button"&&words(n).includes("Update from GitHub")));
-    vm.runInContext('state.installType="user"',ctx);
+    // Settings page: versions only; updates happen in Plugins.
     page=vm.runInContext("settingsPage(d)",ctx);
-    button=nodes(page).find(n=>n.tag==="button"&&words(n).includes("Update from GitHub"));
-    assert(button&&!button.disabled);
-    button.events.click();
-    assert(captured[0]==="Update Settings from GitHub"&&started.length===1);
+    assert(!nodes(page).some(n=>n.tag==="button"&&words(n).includes("Update from GitHub")), "no separate updater");
+    assert(words(page).includes("Plugins"), "points to Plugins");
     vm.runInContext('state.data=d;state.extractResult={path:"/tmp/system-extract-test.tar.gz",name:"system-extract-test.tar.gz",size:2048};state.extractBusy=false;state.extractDownloading=false;',ctx);
     page=vm.runInContext("overview(d)",ctx);
     assert(words(page).includes("Generate and download system extract"));
@@ -114,28 +88,15 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert.match(vm.runInContext("state.extractError",ctx), /Archive saved on the server/);
     assert(words(page).some(x=>x.includes("2.0 KiB")));
     // Plugins page: versions, release comparison and the Media Manager update path.
-    vm.runInContext(`state.admin=true; state.plugins={mediaUpdater:true,plugins:SYS.PLUGINS.map(p=>({...p,installed:p.id!=="cloud-sync",
+    vm.runInContext(`state.admin=true; state.plugins={plugins:SYS.PLUGINS.map(p=>({...p,installed:p.id!=="cloud-sync",
         version:{"storage-console":"0.2.22","cockpit-settings":"0.1.10","disk-usage":"1.1.0"}[p.id]||null,path:"/x"}))};
         state.pluginsChecked=true; state.pluginLatest={"storage-console":{tag:"v0.2.22",source:"release"},"cloud-sync":{tag:"v1.2.0",source:"release"},
         "cockpit-settings":{tag:"v0.1.11",source:"release"},"disk-usage":{tag:"v1.2.0",source:"release"}};`,ctx);
     page=vm.runInContext("pluginsPage()",ctx);
     const text=words(page).join(" ");
-    for (const expected of ["Up to date (v0.2.22)","Not installed","Update in Settings","Update available: v1.2.0","Get it on GitHub"])
+    for (const expected of ["Up to date (v0.2.22)","Not installed","Open Settings","Update available: v1.2.0","Get it on GitHub"])
         assert(text.includes(expected), expected);
-    const install=nodes(page).find(n=>n.tag==="button"&&words(n).includes("Install update"));
-    assert(install&&!install.disabled);
-    let mediaCalls=[];
-    vm.runInContext('SYS.updateMediaManager=async v=>{mediaUpdate(v);return {installed:v}}; loadPlugins=async()=>{};',Object.assign(ctx,{mediaUpdate:v=>mediaCalls.push(v)}));
-    install.events.click();
-    assert.strictEqual(captured[0],"Update Media Manager to 1.2.0");
-    await captured[3]();
-    assert.deepStrictEqual(mediaCalls,["1.2.0"]);
-    vm.runInContext('state.admin=false',ctx);
-    page=vm.runInContext("pluginsPage()",ctx);
-    assert(nodes(page).find(n=>n.tag==="button"&&words(n).includes("Install update")).disabled, "install must need admin");
-    vm.runInContext('state.plugins.mediaUpdater=false; state.admin=true',ctx);
-    page=vm.runInContext("pluginsPage()",ctx);
-    assert(!nodes(page).some(n=>n.tag==="button"&&words(n).includes("Install update")), "no install without the helper");
+    assert(!nodes(page).some(n=>n.tag==="button"&&["Install","Update","Remove","Install update"].some(w=>words(n).includes(w))), "without the installer helper there are no install buttons");
     // With the installer helper: the newest of release and main branch, Update and Update all.
     vm.runInContext(`state.plugins.installAll=true; state.pluginLatest={"storage-console":{tag:"v0.2.23",source:"main",release:"v0.2.22",main:"v0.2.23"},
         "cloud-sync":{tag:"v1.2.0",source:"main",release:"v1.1.5",main:"v1.2.0"},"cockpit-settings":{tag:"v0.1.10",source:"release",release:"v0.1.10",main:"v0.1.10"},
@@ -228,11 +189,8 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     {
         const pluginCalls=[];
         const sandbox=vm.createContext({cockpit:{spawn:(a,o)=>{pluginCalls.push([Array.from(a),o]);return Promise.resolve('{"installed":"1.2.0"}')}}});
-        vm.runInContext(fs.readFileSync(path.join(__dirname,"system.js"),"utf8")+";this.SYS=SYS",sandbox);
-        await assert.rejects(sandbox.SYS.updateMediaManager("main"),/Check for updates/);
-        await sandbox.SYS.updateMediaManager("1.2.0");
-        assert.deepStrictEqual(pluginCalls[0][0],["/usr/local/sbin/cockpit-media-manager-update","install","1.2.0"]);
-        assert.strictEqual(pluginCalls[0][1].superuser,"require");
+        vm.runInContext(fs.readFileSync(path.join(__dirname,"..","system.js"),"utf8")+";this.SYS=SYS",sandbox);
+        assert.strictEqual(sandbox.SYS.updateMediaManager,undefined,"Media Manager updates through the installer too");
         await assert.rejects(sandbox.SYS.githubLatest("bad repo"),/Invalid repository/);
         // Main-branch versions, and the installer run with administrative access.
         const replies={"src/app.js":'"use strict";\nconst STORAGE_CONSOLE_VERSION = "0.2.23";\n',"VERSION":"1.2.0\n","payload/VERSION":"2.3.0\n"};
@@ -240,7 +198,7 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
         const main=vm.createContext({cockpit:{spawn:(a,o)=>{const argv=Array.from(a);mainCalls.push([argv,o]);
             if(argv[0]==="curl")return Promise.resolve(replies[argv.at(-1).split("/raw/main/")[1]]);
             const p=Promise.resolve("{}");p.stream=fn=>{fn("output");return p};return p}}});
-        vm.runInContext(fs.readFileSync(path.join(__dirname,"system.js"),"utf8")+";this.SYS=SYS",main);
+        vm.runInContext(fs.readFileSync(path.join(__dirname,"..","system.js"),"utf8")+";this.SYS=SYS",main);
         const byId=Object.fromEntries(main.SYS.PLUGINS.map(p=>[p.id,p]));
         assert.strictEqual((await main.SYS.githubMain(byId["storage-console"])).tag,"v0.2.23");
         assert.strictEqual((await main.SYS.githubMain(byId["disk-usage"])).tag,"v2.3.0");

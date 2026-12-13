@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.2.8";
+const VERSION = "0.2.9";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -51,14 +51,12 @@ const state = {
     page: "overview", admin: null, data: null, error: "", busy: false,
     packages: null, packagesError: "", packagesBusy: false, packagesChecked: 0, packagesMarker: "",
     releaseAvailable: null, releaseError: "", releaseBusy: false, releaseChecked: 0,
-    github: null, githubError: "", githubBusy: false,
-    plugins: null, pluginsError: "", pluginsBusy: false, pluginLatest: {}, pluginsChecked: false, pluginInstalling: "",
+    plugins: null, pluginsError: "", pluginsBusy: false, pluginLatest: {}, pluginsChecked: false,
     installRun: null, // { title, output, running, ok }
     cockpitPages: null, cockpitPagesError: "", pageRemoving: "",
     otherRepos: null, otherLatest: {}, otherDraft: "", otherStatus: "",
     extractBusy: false, extractDownloading: false, extractResult: null, extractError: "",
     webRedirect: null, webRedirectError: "", webRedirectBusy: false,
-    installType: null,
 };
 function formatBytes(n) {
     if (!Number.isFinite(n) || n < 0) return "unknown size";
@@ -122,28 +120,6 @@ async function checkRelease() {
     try { state.releaseAvailable = await SYS.releaseAvailability() }
     catch (e) { state.releaseAvailable = null; state.releaseError = e.message }
     finally { state.releaseChecked = Date.now(); state.releaseBusy = false; render() }
-}
-async function checkGithub() {
-    if (state.githubBusy) return;
-    state.githubBusy = true; state.githubError = ""; render();
-    try { state.github = await SYS.githubLatest() }
-    catch (e) { state.github = null; state.githubError = e.message }
-    finally { state.githubBusy = false; render() }
-}
-function updateFromGithub() {
-    const tag = state.github?.tag;
-    if (state.installType !== "user" || !tag || SYS.compareVersions(VERSION, tag) !== -1) return;
-    modal("Update Settings from GitHub", [
-        h("p", {}, `Install ${tag} from the public rzv1dk/cockpit-settings release? Downloaded files are checked against SHA256SUMS over HTTPS, but are not independently signed.`),
-        banner("warn", "Only continue if you trust this GitHub repository: the updated helper runs with administrative privileges. Existing helper and interface files are backed up. Keep this page open until the update completes. If an update fails partway, the helper and interface may temporarily have different versions. A scheduled job starting while the helper is replaced may be skipped."),
-    ], "Install update", async () => {
-        state.busy = true; render();
-        try {
-            await SYS.updateFromGithub(tag);
-            toast("Settings updated; reloading.");
-            window.location.reload();
-        } finally { state.busy = false; render() }
-    });
 }
 async function action(fn, message) {
     state.busy = true; render();
@@ -445,27 +421,14 @@ function webRedirectPanel(d) {
 }
 
 function settingsPage(d) {
-    const cmp = state.github ? SYS.compareVersions(VERSION, state.github.tag) : null;
-    const message = state.githubBusy ? "Checking GitHub…"
-        : state.githubError ? `GitHub check failed: ${state.githubError}`
-        : !state.github ? "GitHub has not been checked."
-        : cmp === null ? `Latest release: ${state.github.tag}; versions could not be compared.`
-        : cmp < 0 ? `Update available: ${state.github.tag}.`
-        : cmp === 0 ? `Installed version matches GitHub release ${state.github.tag}.`
-        : `Installed version is newer than GitHub release ${state.github.tag}.`;
-    return [title("Settings", "Cockpit web access, version information and GitHub updates."), warnings(d), webRedirectPanel(d),
+    const stale = d.version && d.version !== VERSION;
+    return [title("Settings", "Cockpit web access and version information."), warnings(d), webRedirectPanel(d),
         panel("Settings web interface and helper",
             h("p", {}, `Interface version: ${VERSION_LABEL} · Helper version: ${d.version || "unknown"}`),
-            h("p", {}, message),
-            h("div", { class: "row" },
-                button(state.githubBusy ? "Checking…" : "Check GitHub", checkGithub, { disabled: state.githubBusy || state.busy }),
-                state.installType === "user" ? button("Update from GitHub", updateFromGithub, { kind: "primary",
-                    disabled: cmp !== -1 || state.githubBusy || state.busy || !!d.running }) : null),
-            state.installType === "manual" || state.installType === "unknown"
-                ? h("p", { class: "help" }, "Update system-wide or custom installations using their original installation method. ",
-                    h("a", { href: "https://github.com/rzv1dk/cockpit-settings/releases", target: "_blank", rel: "noopener noreferrer" }, "GitHub releases"))
-                : null,
-            h("p", { class: "help" }, "Only newer published releases from rzv1dk/cockpit-settings are offered. Updates verify SHA256SUMS over HTTPS, back up both components, and require confirmation. Checksums are not independent signatures."))];
+            stale ? banner("warn", "The interface and helper versions differ. Update Settings in Plugins to bring them back in step.") : null,
+            h("p", { class: "help" }, "Settings is installed, updated and removed in ",
+                h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"),
+                ", with the other plugins."))];
 }
 /* ---------- Plugins: every Cockpit plugin from this collection in one place ---------- */
 async function loadPlugins() {
@@ -650,21 +613,6 @@ function installRunPanel() {
             run.running ? null : button("Close", () => { state.installRun = null; render() })),
         h("pre", { class: "install-log", id: "install-log" }, run.output || "Starting…"));
 }
-function installMediaManager(version) {
-    modal(`Update Media Manager to ${version}`, [
-        h("p", {}, `Download Media Manager ${version} from GitHub and switch to it? The archive is checked against the release's SHA-256 checksum, which comes from the same repository and is not an independent signature.`),
-        h("p", {}, "Previous releases are kept. Saved settings, credentials, queues and media are not changed. Reload Cockpit afterwards; background workers keep running the previous code until they restart."),
-    ], "Install update", async () => {
-        state.pluginInstalling = "disk-usage"; render();
-        try {
-            const result = await SYS.updateMediaManager(version);
-            toast(`Installed Media Manager ${result.installed}. Reload Cockpit to load it.`);
-        } finally {
-            state.pluginInstalling = "";
-            await loadPlugins();
-        }
-    });
-}
 /* Other GitHub plugins: repositories the viewer chooses to watch. Saved in this browser
    under the same key as the Media Manager Plugins page, so both show the same list. */
 const OTHER_REPOS_KEY = "cockpit-plugins.github-repositories";
@@ -737,7 +685,7 @@ function pluginsPage() {
     const list = state.plugins?.plugins || [];
     const jump = path => e => { e.preventDefault(); cockpit.jump(path) };
     const canInstall = state.plugins?.installAll;
-    const busy = Boolean(state.installRun?.running || state.pluginInstalling);
+    const busy = Boolean(state.installRun?.running);
     const row = p => {
         const latest = state.pluginLatest[p.id];
         const cmp = p.version && latest?.tag ? SYS.compareVersions(p.version.replace(/-local$/, ""), latest.tag) : null;
@@ -762,13 +710,7 @@ function pluginsPage() {
                     { kind: "danger", disabled: state.admin !== true || busy }));
             action = h("div", { class: "row-actions" }, ...controls);
         } else if (!p.installed) action = h("a", { href: `https://github.com/${p.repo}/releases`, target: "_blank", rel: "noopener noreferrer" }, "Get it on GitHub");
-        else if (p.id === "disk-usage" && cmp === -1 && latest?.source === "release" && state.plugins.mediaUpdater)
-            action = button(state.pluginInstalling === p.id ? "Installing…" : "Install update", () => installMediaManager(latest.tag.slice(1)),
-                { kind: "primary", disabled: state.admin !== true || !!state.pluginInstalling });
-        else if (p.id === "cockpit-settings")
-            action = h("a", { href: "#/settings", onclick: e => { e.preventDefault(); cockpit.location.go(["settings"]) } },
-                cmp === -1 ? "Update in Settings" : "Settings");
-        else action = h("a", { href: p.open, onclick: jump(p.open) }, cmp === -1 ? `Update in ${p.name}` : `Open ${p.name}`);
+        else action = h("a", { href: p.open, onclick: jump(p.open) }, `Open ${p.name}`);
         return h("tr", {},
             h("td", {}, h("div", { class: "name" }, p.name),
                 h("div", { class: "sub" }, h("a", { href: `https://github.com/${p.repo}`, target: "_blank", rel: "noopener noreferrer" }, p.repo))),
@@ -833,7 +775,6 @@ function route() {
     state.page = pages[p] ? p : "overview";
     render();
     if (state.page === "settings" && state.admin === true && state.data?.version === VERSION) loadWebRedirect();
-    if (state.page === "settings") SYS.installation().then(type => { state.installType = type; render(); });
     if (state.page === "plugins" && !state.plugins) void loadPlugins();
     // Check GitHub for newer versions whenever the Plugins page is opened.
     if (state.page === "plugins" && !state.pluginsBusy) void checkPluginReleases();

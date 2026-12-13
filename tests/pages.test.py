@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-here = Path(__file__).resolve().parent
+here = Path(__file__).resolve().parents[1]
 assert os.geteuid() == 0, "run as root, in a disposable environment"
 loader = importlib.machinery.SourceFileLoader("runner", str(here / "cockpit-settings-runner"))
 spec = importlib.util.spec_from_loader("runner", loader)

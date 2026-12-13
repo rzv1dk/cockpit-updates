@@ -3,7 +3,6 @@
 import datetime
 import fcntl
 import grp
-import gzip
 import hashlib
 import io
 import json
@@ -29,7 +28,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.2.8"
+VERSION = "0.2.9"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -55,7 +54,6 @@ add chain inet {WEB_TABLE} output {{ type nat hook output priority -110; policy 
 add rule inet {WEB_TABLE} prerouting fib daddr type local tcp dport {{ 80, 443 }} redirect to :9090
 add rule inet {WEB_TABLE} output fib daddr type local tcp dport {{ 80, 443 }} redirect to :9090
 """
-GITHUB_REPO = "rzv1dk/cockpit-settings"
 HEADER = "# Managed by Cockpit Settings. Package updates only.\n"
 RUN_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -415,85 +413,6 @@ def release_availability():
         except (OSError, ValueError, RuntimeError):
             return {"state": "unknown", "message": "Could not check Debian stable metadata."}
     return {"state": "unknown", "message": "Release checks support Debian and Ubuntu only."}
-
-def release_archive(tag):
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        raise RuntimeError("Invalid GitHub release tag.")
-    asset = f"cockpit-settings-{tag}.tar.gz"
-    base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/"
-    checksums = https_bytes(base + "SHA256SUMS", 128 * 1024, 30).decode("ascii", "strict")
-    match = re.search(r"(?m)^([0-9a-fA-F]{64}) [ *]" + re.escape(asset) + r"$", checksums)
-    if not match:
-        raise RuntimeError("Release checksum is missing.")
-    archive = https_bytes(base + asset, 5 * 1024 * 1024, 60)
-    if hashlib.sha256(archive).hexdigest() != match[1].lower():
-        raise RuntimeError("Release checksum verification failed.")
-    with gzip.GzipFile(fileobj=io.BytesIO(archive)) as stream:
-        raw = stream.read(8 * 1024 * 1024 + 1)
-    if len(raw) > 8 * 1024 * 1024:
-        raise RuntimeError("Release archive is too large.")
-    expected = {"app.js", "system.js", "app.css", "index.html", "manifest.json",
-                "README.md", "VERSION", "updater.py", "cockpit-settings-runner"}
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
-        for member in tf.getmembers():
-            name = member.name.rstrip("/")
-            if name == "cockpit-settings" and member.isdir():
-                continue
-            if not name.startswith("cockpit-settings/") or not member.isfile():
-                raise RuntimeError("Unexpected file in release archive.")
-            short = name.removeprefix("cockpit-settings/")
-            if short not in expected or short in files or member.size > 2 * 1024 * 1024:
-                raise RuntimeError("Invalid or duplicate release file.")
-            files[short] = tf.extractfile(member).read()
-    if set(files) != expected or files["VERSION"].decode("ascii").strip() != tag[1:]:
-        raise RuntimeError("Release contents or version do not match.")
-    return files
-
-def self_update(tag):
-    def version(text):
-        if not re.fullmatch(r"\d+\.\d+\.\d+", text):
-            raise RuntimeError("Invalid installed version.")
-        return tuple(map(int, text.split(".")))
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or version(tag[1:]) < version(VERSION):
-        raise RuntimeError("GitHub release cannot be older than the installed helper.")
-    files = release_archive(tag)
-    source = files["cockpit-settings-runner"]
-    compile(source, "cockpit-settings-runner", "exec")
-    if not re.search(rb'(?m)^VERSION = "' + re.escape(tag[1:].encode()) + rb'"$', source):
-        raise RuntimeError("Release helper version does not match the release.")
-    lock = take_lock()
-    try:
-        destination = Path(RUNNER)
-        info = destination.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
-            raise RuntimeError("Installed helper is not a root-owned regular file.")
-        if version(tag[1:]) == version(VERSION):
-            if hashlib.sha256(destination.read_bytes()).digest() != hashlib.sha256(source).digest():
-                raise RuntimeError("The installed helper has the same version but different contents.")
-            return {"version": tag[1:], "backup": "", "already": True}
-        backup_dir = STATE / "backups"
-        backup_dir.mkdir(mode=0o700, exist_ok=True)
-        if backup_dir.is_symlink() or not backup_dir.is_dir() or backup_dir.stat().st_uid != 0:
-            raise RuntimeError("Unsafe helper backup directory.")
-        fd, backup = tempfile.mkstemp(prefix="runner-", dir=backup_dir)
-        with os.fdopen(fd, "wb") as f:
-            f.write(destination.read_bytes())
-        os.chmod(backup, 0o600)
-        fd, temporary = tempfile.mkstemp(prefix=".cockpit-settings-", dir=destination.parent)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(source)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(temporary, 0o755)
-            os.replace(temporary, destination)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-        return {"version": tag[1:], "backup": backup, "already": False}
-    finally:
-        os.close(lock)
 
 def preflight(log):
     info = osinfo()
@@ -1297,8 +1216,6 @@ def main(args):
         print(json.dumps(updates_info()))
     elif args == ["release-availability"]:
         print(json.dumps(release_availability()))
-    elif len(args) == 2 and args[0] == "self-update":
-        print(json.dumps(self_update(args[1])))
     elif len(args) == 2 and args[0] == "log":
         print(read_log(args[1]))
     elif len(args) == 2 and args[0] == "pages":
