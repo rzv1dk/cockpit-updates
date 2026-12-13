@@ -1,0 +1,28 @@
+{
+    "version": 0,
+    "requires": {
+        "cockpit": "300"
+    },
+    "tools": {
+        "index": {
+            "label": "Settings",
+            "order": 33,
+            "keywords": [
+                {
+                    "matches": [
+                        "settings",
+                        "system",
+                        "apt",
+                        "packages",
+                        "patching",
+                        "updates",
+                        "upgrade",
+                        "debian",
+                        "ubuntu",
+                        "plugins"
+                    ]
+                }
+            ]
+        }
+    }
+}

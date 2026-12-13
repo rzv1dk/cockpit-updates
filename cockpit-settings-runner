@@ -1,0 +1,1329 @@
+#!/usr/bin/python3 -I
+"""Privileged Cockpit Settings runner. All managed files are confined to its own paths."""
+import datetime
+import fcntl
+import grp
+import gzip
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+STATE = Path("/var/lib/cockpit-settings")
+LOGS = Path("/var/log/cockpit-settings")
+RUN = Path("/run/cockpit-settings")
+CRON = Path("/etc/cron.d/cockpit-settings")
+OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
+RUNNER = "/usr/local/sbin/cockpit-settings-runner"
+VERSION = "0.2.7"
+WEB_UNIT = "cockpit-settings-web-redirect.service"
+WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
+WEB_TABLE = "cockpit_settings_web"
+WEB_MARKER = "Managed by Cockpit Settings"
+WEB_SERVICE = f"""[Unit]
+Description=Cockpit Settings standard web ports
+After=nftables.service cockpit.socket
+PartOf=nftables.service
+Wants=cockpit.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={RUNNER} web-redirect start
+ExecStop={RUNNER} web-redirect stop
+
+[Install]
+WantedBy=multi-user.target
+"""
+WEB_RULES = f"""create table inet {WEB_TABLE} {{ comment "{WEB_MARKER}"; }}
+add chain inet {WEB_TABLE} prerouting {{ type nat hook prerouting priority -110; policy accept; }}
+add chain inet {WEB_TABLE} output {{ type nat hook output priority -110; policy accept; }}
+add rule inet {WEB_TABLE} prerouting fib daddr type local tcp dport {{ 80, 443 }} redirect to :9090
+add rule inet {WEB_TABLE} output fib daddr type local tcp dport {{ 80, 443 }} redirect to :9090
+"""
+GITHUB_REPO = "rzv1dk/cockpit-settings"
+HEADER = "# Managed by Cockpit Settings. Package updates only.\n"
+RUN_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
+TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+TARGET = re.compile(r"^\d{2}\.\d{2}$")
+CRON_RE = re.compile(re.escape(HEADER) + r"SHELL=/bin/sh\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n"
+                     + r"(\d{1,2}) (\d{1,2}) \* \* \* root " + re.escape(RUNNER) + r" scheduled\n")
+EXTRACT_DIR = "system-extracts"
+EXTRACT_LIMIT = 8 * 1024 * 1024
+EXTRACT_TOTAL_LIMIT = 48 * 1024 * 1024
+TREE_LIMIT = 50000
+# Kernel and runtime filesystems. Mounted data is skipped by device instead of by name.
+SKIP_ROOT_DIRS = {"proc", "sys", "dev", "run"}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8",
+       "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l", "UCF_FORCE_CONFFOLD": "1"}
+APT = ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=600", "-o", "Acquire::Retries=3",
+       "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+
+def ensure():
+    for d in (STATE, LOGS, RUN):
+        d.mkdir(parents=True, exist_ok=True, mode=0o750)
+        if d.is_symlink() or not d.is_dir():
+            raise RuntimeError(f"Unsafe managed directory: {d}")
+
+def write_json(path, value):
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f)
+            f.write("\n")
+        os.chmod(name, 0o600)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+def osinfo():
+    data = {}
+    for line in Path("/etc/os-release").read_text().splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            data[k] = v.strip().strip("\"'")
+    return {"id": data.get("ID", ""), "version": data.get("VERSION_ID", ""),
+            "name": data.get("PRETTY_NAME", "Unknown"), "host": os.uname().nodename}
+
+def schedule_info():
+    if not CRON.exists():
+        return {"enabled": False, "time": ""}
+    if CRON.is_symlink():
+        return {"enabled": False, "error": "Schedule file is a symlink; refusing to manage it."}
+    text = CRON.read_text()
+    m = CRON_RE.fullmatch(text)
+    if not m or int(m[1]) > 59 or int(m[2]) > 23:
+        return {"enabled": False, "error": "Schedule file is not an unmodified Cockpit Settings schedule."}
+    return {"enabled": True, "time": f"{int(m[2]):02d}:{int(m[1]):02d}"}
+
+def schedule(action, value=""):
+    if CRON.is_symlink():
+        raise RuntimeError("Refusing to change a symlink schedule.")
+    if CRON.exists():
+        existing = CRON_RE.fullmatch(CRON.read_text())
+        if not existing or int(existing[1]) > 59 or int(existing[2]) > 23:
+            raise RuntimeError("Refusing to change an existing unmanaged or modified schedule.")
+    if action == "disable":
+        if CRON.exists():
+            CRON.unlink()
+        return
+    if action != "enable" or not TIME.fullmatch(value):
+        raise RuntimeError("Schedule time must be HH:MM.")
+    if osinfo()["id"] not in ("debian", "ubuntu"):
+        raise RuntimeError("Automatic updates support Debian and Ubuntu only.")
+    hh, mm = TIME.fullmatch(value).groups()
+    content = HEADER + "SHELL=/bin/sh\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n" + \
+        f"{int(mm)} {int(hh)} * * * root {RUNNER} scheduled\n"
+    fd, name = tempfile.mkstemp(prefix=".cockpit-settings-", dir=CRON.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.chmod(name, 0o644)
+        os.replace(name, CRON)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+def timer_details(timer, service):
+    timer_props = systemctl("show", timer, "-p", "ActiveState,NextElapseUSecRealtime,LastTriggerUSec")
+    service_props = systemctl("show", service, "-p", "Result,ExecMainExitTimestamp")
+    values = dict(line.split("=", 1) for line in (timer_props + "\n" + service_props).splitlines() if "=" in line)
+    return {"state": values.get("ActiveState"), "next": values.get("NextElapseUSecRealtime"),
+            "last": values.get("LastTriggerUSec"),
+            "result": values.get("Result") if values.get("ExecMainExitTimestamp") else None}
+
+
+def other_patcher():
+    """Optional site patch job to report and coordinate with, from OTHER_PATCHER.
+
+    Example: {"name": "Nightly patch script", "timer": "nightly-patch.timer",
+              "service": "nightly-patch.service", "lock": "/run/lock/nightly-patch.lock"}
+    """
+    try:
+        raw = json.loads(OTHER_PATCHER.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"{OTHER_PATCHER} could not be read: {e}")
+    unit = re.compile(r"[A-Za-z0-9@_.:-]{1,200}")
+    if (not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not 0 < len(raw["name"]) <= 60
+            or not isinstance(raw.get("timer"), str) or not raw["timer"].endswith(".timer") or not unit.fullmatch(raw["timer"])
+            or not isinstance(raw.get("service"), str) or not raw["service"].endswith(".service") or not unit.fullmatch(raw["service"])
+            or ("lock" in raw and (not isinstance(raw["lock"], str) or not re.fullmatch(r"/run/lock/[A-Za-z0-9_.-]{1,100}\.lock", raw["lock"])))):
+        raise RuntimeError(f"{OTHER_PATCHER} needs name, timer, service and an optional /run/lock/*.lock path.")
+    return raw
+
+
+def web_command(argv, text=None):
+    result = subprocess.run(argv, input=text, capture_output=True, text=True, env=ENV, timeout=20)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"{argv[0]} failed")
+    return result.stdout
+
+
+def web_table_status():
+    data = json.loads(web_command(["nft", "-j", "list", "tables"]))
+    for item in data["nftables"]:
+        table = item.get("table", {})
+        if table.get("family") == "inet" and table.get("name") == WEB_TABLE:
+            return "active" if table.get("comment") == WEB_MARKER else "foreign"
+    return "missing"
+
+
+def web_status():
+    if WEB_PATH.is_symlink() or (WEB_PATH.exists() and WEB_PATH.read_text() != WEB_SERVICE):
+        return {"enabled": False, "error": f"{WEB_UNIT} already exists and is not managed by Settings."}
+    enabled = systemctl("is-enabled", WEB_UNIT) == "enabled" if WEB_PATH.exists() else False
+    try:
+        table = web_table_status()
+        if table == "foreign":
+            raise RuntimeError(f"Firewall table {WEB_TABLE} already exists and is not managed by Settings.")
+        return {"enabled": enabled, "active": table == "active", "configured": WEB_PATH.exists()}
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        return {"enabled": enabled, "configured": WEB_PATH.exists(), "error": str(error)}
+
+
+def web_redirect(action):
+    if action == "status":
+        return web_status()
+    if WEB_PATH.is_symlink() or (WEB_PATH.exists() and WEB_PATH.read_text() != WEB_SERVICE):
+        raise RuntimeError("Refusing to change an unmanaged service.")
+    if action in ("start", "stop"):
+        if not WEB_PATH.exists():
+            raise RuntimeError("The redirect service is not configured.")
+        table = web_table_status()
+        if table == "foreign":
+            raise RuntimeError("Refusing to change an unmanaged firewall table.")
+        if action == "stop":
+            if table == "active":
+                web_command(["nft", "delete", "table", "inet", WEB_TABLE])
+        elif table == "missing":
+            for port in (80, 443):
+                if web_command(["ss", "-Hlt", f"sport = :{port}"]).strip():
+                    raise RuntimeError(f"TCP port {port} is already in use.")
+            if systemctl("is-active", "cockpit.socket") != "active":
+                raise RuntimeError("Cockpit's socket is not active.")
+            web_command(["nft", "-f", "-"], WEB_RULES)
+        return None
+    lock = take_lock()
+    try:
+        # Recheck ownership under the operation lock.
+        status = web_status()
+        if action == "disable":
+            if status.get("configured"):
+                web_command(["systemctl", "disable", "--now", WEB_UNIT])
+                WEB_PATH.unlink()
+                web_command(["systemctl", "daemon-reload"])
+            return web_status()
+        if status.get("error"):
+            raise RuntimeError(status["error"])
+        if not status["active"]:
+            web_command(["nft", "-c", "-f", "-"], WEB_RULES)
+        new = not WEB_PATH.exists()
+        if new:
+            with WEB_PATH.open("x") as unit:
+                unit.write(WEB_SERVICE)
+        try:
+            web_command(["systemctl", "daemon-reload"])
+            web_command(["systemctl", "enable", WEB_UNIT])
+            web_command(["systemctl", "restart", WEB_UNIT])
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            if new:
+                web_command(["systemctl", "disable", "--now", WEB_UNIT])
+                WEB_PATH.unlink()
+                web_command(["systemctl", "daemon-reload"])
+            raise
+        return web_status()
+    finally:
+        os.close(lock)
+
+
+def status():
+    ensure()
+    entries = []
+    for p in sorted(LOGS.glob("*.json"), reverse=True)[:100]:
+        if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
+            continue
+        try:
+            entries.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            continue
+    current = None
+    try:
+        data = json.loads((RUN / "current.json").read_text())
+        os.kill(int(data["pid"]), 0)
+        if RUNNER not in Path(f"/proc/{int(data['pid'])}/cmdline").read_bytes().decode("utf-8", "replace"):
+            raise ValueError("Stale process record")
+        current = data
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    for entry in entries:
+        if entry.get("status") == "running" and (not current or current.get("id") != entry.get("id")):
+            entry["status"] = "interrupted"
+            entry["error"] = "The runner is no longer active; inspect the log and package state before retrying."
+    preflight = None
+    try:
+        p = STATE / "preflight.json"
+        if not p.is_symlink():
+            preflight = json.loads(p.read_text())
+            preflight["fresh"] = 0 <= time.time() - preflight["timestamp"] <= 1800
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    cron, schedule_data = systemctl("is-active", "cron"), schedule_info()
+    last = next((job for job in entries if job.get("action") == "scheduled"), {})
+    next_run = None
+    if cron == "active" and schedule_data["enabled"]:
+        now = datetime.datetime.now()
+        hour, minute = map(int, schedule_data["time"].split(":"))
+        candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate <= now:
+            candidate += datetime.timedelta(days=1)
+        next_run = candidate.astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    other = other_patcher()
+    legacy = timer_details(other["timer"], other["service"]) if other else {"state": None}
+    apt = timer_details("apt-daily-upgrade.timer", "apt-daily-upgrade.service")
+    reboot = systemctl("show", "apt-daily-upgrade.service", "-p", "LoadState", "--value")
+    try:
+        config = capture(["apt-config", "shell", "REBOOT", "Unattended-Upgrade::Automatic-Reboot/b"], 5)[1]
+        apt_reboot = "Enabled by APT policy" if re.search(r"REBOOT='(?:true|1)'", config) else "Not enabled in APT policy"
+    except (OSError, subprocess.TimeoutExpired):
+        apt_reboot = "Unknown"
+    return {"version": VERSION, "os": osinfo(), "cron": cron,
+            "cronEnabled": systemctl("is-enabled", "cron"), "schedule": schedule_data,
+            "legacyPatchTimer": legacy["state"], "otherPatcherName": other["name"] if other else None,
+            "aptDailyTimer": apt["state"],
+            "updateSchedules": [
+                {"name": "Settings daily updates", "state": "active" if next_run else "inactive", "next": next_run,
+                 "last": last.get("started"), "result": last.get("status"), "reboot": "No automatic reboot"},
+                *([{"name": other["name"], **legacy, "reboot": "May reboot; controlled by that job"}] if other else []),
+                {"name": "APT unattended upgrades", **apt, "reboot": apt_reboot if reboot == "loaded" else "Unknown"},
+            ],
+            "rebootRequired": Path("/run/reboot-required").exists(),
+            "releaseTool": bool(shutil.which("do-release-upgrade")), "running": current,
+            "preflight": preflight, "history": entries}
+
+def take_lock():
+    ensure()
+    path = RUN / "operation.lock"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise RuntimeError("Unsafe operation lock.")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise RuntimeError("Another Cockpit Settings operation is running.")
+    return fd
+
+def execute(args, log, timeout=None):
+    log.write("\n$ " + " ".join(args) + "\n")
+    log.flush()
+    r = subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, env=ENV, timeout=timeout)
+    log.flush()
+    if r.returncode:
+        raise RuntimeError(f"Command failed (exit {r.returncode}): {args[0]}")
+
+def capture(args, timeout=180, limit=65536):
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENV, timeout=timeout)
+    return p.returncode, p.stdout[-limit:]
+
+def updates_info():
+    if osinfo()["id"] not in ("debian", "ubuntu"):
+        raise RuntimeError("Package checks support Debian and Ubuntu only.")
+    rc, output = capture(APT + ["--simulate", "--with-new-pkgs", "--no-remove", "upgrade"], 120, 1024 * 1024)
+    m = re.search(r"(?m)^(\d+) upgraded, (\d+) newly installed, (\d+) to remove and (\d+) not upgraded\.", output)
+    if rc or not m:
+        raise RuntimeError("APT could not provide a reliable update summary. Refresh package lists and retry.")
+    upgraded, new, removed, held = map(int, m.groups())
+    packages = []
+    for line in output.splitlines():
+        match = re.match(r"^Inst\s+(\S+)(?:\s+\[([^\]]+)\])?\s+\((\S+)", line)
+        if match:
+            packages.append({"name": match[1], "installed": match[2] or "", "candidate": match[3],
+                             "action": "upgrade" if match[2] else "new dependency"})
+    return {"checkedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "upgraded": upgraded, "new": new, "removed": removed, "held": held,
+            "packages": packages, "complete": len(packages) >= upgraded + new}
+
+class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, url):
+        if urllib.parse.urlparse(url).scheme != "https":
+            raise RuntimeError("Refusing a non-HTTPS redirect.")
+        return super().redirect_request(req, fp, code, msg, headers, url)
+
+def https_bytes(url, limit, timeout=20):
+    if urllib.parse.urlparse(url).scheme != "https":
+        raise RuntimeError("Only HTTPS URLs are allowed.")
+    opener = urllib.request.build_opener(HTTPSRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "cockpit-settings"})
+    with opener.open(req, timeout=timeout) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError("Downloaded response is too large.")
+    return data
+
+def release_availability():
+    info = osinfo()
+    if info["id"] == "ubuntu":
+        if not shutil.which("do-release-upgrade"):
+            return {"state": "unknown", "message": "Ubuntu release upgrader is not installed."}
+        try:
+            rc, text = capture(["do-release-upgrade", "-c"], 60)
+        except (OSError, subprocess.TimeoutExpired):
+            return {"state": "unknown", "message": "Ubuntu release check failed or timed out."}
+        match = re.search(r"New release ['\"](\d{2}\.\d{2})['\"] available", text)
+        if rc == 0 and match:
+            return {"state": "available", "version": match[1], "message": "Next release offered by Ubuntu; preflight is still required."}
+        if rc == 1 and "No new release found." in text and not re.search(r"failed to|unable to|could not|error", text, re.I):
+            return {"state": "none", "message": "Ubuntu reports no new supported release under the current release-upgrade policy."}
+        return {"state": "unknown", "message": "Ubuntu could not confirm release availability. Check connectivity and the official upgrader."}
+    if info["id"] == "debian":
+        current = re.match(r"^(\d+)(?:\.\d+)?$", info["version"])
+        if not current:
+            return {"state": "unknown", "message": "The installed Debian version could not be compared to stable."}
+        try:
+            text = https_bytes("https://deb.debian.org/debian/dists/stable/Release", 1024 * 1024).decode("utf-8", "replace")
+            version = re.search(r"(?m)^Version:\s*(\d+(?:\.\d+)?)\s*$", text)
+            codename = re.search(r"(?m)^Codename:\s*([a-z0-9-]+)\s*$", text)
+            if not version or not codename:
+                raise ValueError("missing release fields")
+            state = "available" if int(version[1].split(".")[0]) > int(current[1]) else "none"
+            return {"state": state, "version": version[1], "codename": codename[1],
+                    "message": "Informational Debian stable check only; verify release notes and sequential upgrade requirements."}
+        except (OSError, ValueError, RuntimeError):
+            return {"state": "unknown", "message": "Could not check Debian stable metadata."}
+    return {"state": "unknown", "message": "Release checks support Debian and Ubuntu only."}
+
+def release_archive(tag):
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise RuntimeError("Invalid GitHub release tag.")
+    asset = f"cockpit-settings-{tag}.tar.gz"
+    base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/"
+    checksums = https_bytes(base + "SHA256SUMS", 128 * 1024, 30).decode("ascii", "strict")
+    match = re.search(r"(?m)^([0-9a-fA-F]{64}) [ *]" + re.escape(asset) + r"$", checksums)
+    if not match:
+        raise RuntimeError("Release checksum is missing.")
+    archive = https_bytes(base + asset, 5 * 1024 * 1024, 60)
+    if hashlib.sha256(archive).hexdigest() != match[1].lower():
+        raise RuntimeError("Release checksum verification failed.")
+    with gzip.GzipFile(fileobj=io.BytesIO(archive)) as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise RuntimeError("Release archive is too large.")
+    expected = {"app.js", "system.js", "app.css", "index.html", "manifest.json",
+                "README.md", "VERSION", "updater.py", "cockpit-settings-runner"}
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+        for member in tf.getmembers():
+            name = member.name.rstrip("/")
+            if name == "cockpit-settings" and member.isdir():
+                continue
+            if not name.startswith("cockpit-settings/") or not member.isfile():
+                raise RuntimeError("Unexpected file in release archive.")
+            short = name.removeprefix("cockpit-settings/")
+            if short not in expected or short in files or member.size > 2 * 1024 * 1024:
+                raise RuntimeError("Invalid or duplicate release file.")
+            files[short] = tf.extractfile(member).read()
+    if set(files) != expected or files["VERSION"].decode("ascii").strip() != tag[1:]:
+        raise RuntimeError("Release contents or version do not match.")
+    return files
+
+def self_update(tag):
+    def version(text):
+        if not re.fullmatch(r"\d+\.\d+\.\d+", text):
+            raise RuntimeError("Invalid installed version.")
+        return tuple(map(int, text.split(".")))
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or version(tag[1:]) < version(VERSION):
+        raise RuntimeError("GitHub release cannot be older than the installed helper.")
+    files = release_archive(tag)
+    source = files["cockpit-settings-runner"]
+    compile(source, "cockpit-settings-runner", "exec")
+    if not re.search(rb'(?m)^VERSION = "' + re.escape(tag[1:].encode()) + rb'"$', source):
+        raise RuntimeError("Release helper version does not match the release.")
+    lock = take_lock()
+    try:
+        destination = Path(RUNNER)
+        info = destination.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+            raise RuntimeError("Installed helper is not a root-owned regular file.")
+        if version(tag[1:]) == version(VERSION):
+            if hashlib.sha256(destination.read_bytes()).digest() != hashlib.sha256(source).digest():
+                raise RuntimeError("The installed helper has the same version but different contents.")
+            return {"version": tag[1:], "backup": "", "already": True}
+        backup_dir = STATE / "backups"
+        backup_dir.mkdir(mode=0o700, exist_ok=True)
+        if backup_dir.is_symlink() or not backup_dir.is_dir() or backup_dir.stat().st_uid != 0:
+            raise RuntimeError("Unsafe helper backup directory.")
+        fd, backup = tempfile.mkstemp(prefix="runner-", dir=backup_dir)
+        with os.fdopen(fd, "wb") as f:
+            f.write(destination.read_bytes())
+        os.chmod(backup, 0o600)
+        fd, temporary = tempfile.mkstemp(prefix=".cockpit-settings-", dir=destination.parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(source)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(temporary, 0o755)
+            os.replace(temporary, destination)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return {"version": tag[1:], "backup": backup, "already": False}
+    finally:
+        os.close(lock)
+
+def preflight(log):
+    info = osinfo()
+    warnings, errors = [], []
+    if info["id"] != "ubuntu":
+        errors.append("One-click release upgrades currently support Ubuntu only. Debian requires the official interactive release procedure.")
+    if not shutil.which("do-release-upgrade"):
+        errors.append("Ubuntu release upgrader is not installed.")
+    free = shutil.disk_usage("/").free
+    if free < 5 * 1024**3:
+        errors.append("Less than 5 GiB is free on the root filesystem.")
+    rc, update = capture(APT + ["-o", "APT::Update::Error-Mode=any", "update"], 300)
+    log.write("Package index refresh:\n" + update)
+    if rc:
+        errors.append("Package indexes could not be refreshed successfully.")
+    rc, audit = capture(["dpkg", "--audit"])
+    if rc or audit.strip():
+        errors.append("dpkg reports unfinished package configuration; inspect the log.")
+    log.write("dpkg audit:\n" + (audit or "(clean)\n"))
+    rc, simulation = capture(APT + ["--simulate", "--with-new-pkgs", "--no-remove", "upgrade"])
+    log.write("\nPackage simulation:\n" + simulation)
+    m = re.search(r"(?m)^(\d+) upgraded, (\d+) newly installed, (\d+) to remove and (\d+) not upgraded\.", simulation)
+    if rc or not m:
+        errors.append("Could not reliably determine package upgrade status.")
+    elif any(int(x) for x in m.groups()):
+        errors.append("Install all available package upgrades and resolve held-back packages before a release upgrade.")
+    rc, held = capture(["apt-mark", "showhold"])
+    if rc:
+        errors.append("Could not check held packages.")
+    elif held.strip():
+        errors.append("Held packages are present; review and resolve them before upgrading.")
+        log.write("\nHeld packages:\n" + held)
+    target = ""
+    if info["id"] == "ubuntu" and shutil.which("do-release-upgrade"):
+        rc, check = capture(["do-release-upgrade", "-c"], 240)
+        log.write("\nOfficial Ubuntu release check:\n" + check)
+        m = re.search(r"New release ['\"](\d{2}\.\d{2})['\"] available", check)
+        if rc or not m:
+            errors.append("No next supported Ubuntu release was confirmed by the official upgrader.")
+        else:
+            target = m.group(1)
+    warnings.append("Backups cannot be verified by this tool. A 5 GiB space check does not guarantee enough space. Third-party repositories may be disabled; packages may be removed and the system may reboot.")
+    log.write("\nWarnings:\n" + "\n".join(warnings) + "\n")
+    if errors:
+        log.write("\nPreflight blockers:\n" + "\n".join(errors) + "\n")
+    result = {"timestamp": time.time(), "os": info, "target": target, "ready": not errors and bool(target),
+              "freeBytes": free, "warnings": warnings, "errors": errors}
+    write_json(STATE / "preflight.json", result)
+    return result
+
+def job(action, target=""):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    record = {"id": ident, "action": action, "started": now.isoformat(), "status": "running", "pid": os.getpid()}
+    try:
+        lock = take_lock()
+    except RuntimeError as e:
+        if str(e) != "Another Cockpit Settings operation is running.":
+            raise
+        record.update(status="skipped", error=str(e), finished=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        write_json(LOGS / (ident + ".json"), record)
+        raise
+    legacy_lock = None
+    try:
+        write_json(RUN / "current.json", record)
+        write_json(LOGS / (ident + ".json"), record)
+        with open(LOGS / (ident + ".log"), "x", encoding="utf-8", buffering=1) as log:
+            os.chmod(LOGS / (ident + ".log"), 0o600)
+            try:
+                if osinfo()["id"] not in ("debian", "ubuntu"):
+                    raise RuntimeError("Package operations support Debian and Ubuntu only.")
+                other = other_patcher()
+                if other and other.get("lock"):
+                    legacy_lock = os.open(other["lock"],
+                        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                    if not stat.S_ISREG(os.fstat(legacy_lock).st_mode):
+                        raise RuntimeError("Unsafe patch lock.")
+                    try:
+                        fcntl.flock(legacy_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise RuntimeError(f"{other['name']} is running; try again later.")
+                if action in ("update", "upgrade", "scheduled", "preflight"):
+                    (STATE / "preflight.json").unlink(missing_ok=True)
+                if action in ("update", "scheduled"):
+                    execute(APT + ["-o", "APT::Update::Error-Mode=any", "update"], log)
+                if action in ("upgrade", "scheduled"):
+                    execute(APT + ["--assume-yes", "--with-new-pkgs", "--no-remove", "upgrade"], log)
+                if action == "preview":
+                    execute(APT + ["--simulate", "--with-new-pkgs", "--no-remove", "upgrade"], log)
+                if action == "preflight":
+                    preflight(log)
+                if action == "release":
+                    if not TARGET.fullmatch(target):
+                        raise RuntimeError("Invalid target release.")
+                    try:
+                        old = json.loads((STATE / "preflight.json").read_text())
+                    except (OSError, ValueError):
+                        raise RuntimeError("A successful preflight is required.")
+                    if not old.get("ready") or old.get("target") != target or not 0 <= time.time() - old["timestamp"] <= 1800:
+                        raise RuntimeError("Preflight is missing, stale, or for a different release.")
+                    (STATE / "preflight.json").unlink(missing_ok=True)
+                    check = preflight(log)
+                    if not check["ready"] or check["target"] != target:
+                        raise RuntimeError("Preflight changed; release upgrade was not started.")
+                    (STATE / "preflight.json").unlink(missing_ok=True)
+                    log.write("\nStarting noninteractive Ubuntu release upgrade. This can remove packages and may reboot.\n")
+                    execute(["do-release-upgrade", "-f", "DistUpgradeViewNonInteractive"], log)
+                record["status"] = "ok"
+                log.write("\nCompleted successfully.\n")
+            except Exception as e:
+                record["status"], record["error"] = "failed", str(e)
+                log.write("\nFAILED: " + str(e) + "\n")
+        record["finished"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        write_json(LOGS / (ident + ".json"), record)
+        if record["status"] == "failed":
+            raise RuntimeError(record.get("error", "Operation failed."))
+    finally:
+        if legacy_lock is not None:
+            os.close(legacy_lock)
+        (RUN / "current.json").unlink(missing_ok=True)
+        os.close(lock)
+
+def read_log(ident):
+    if not RUN_ID.fullmatch(ident):
+        raise RuntimeError("Invalid log ID.")
+    p = LOGS / (ident + ".log")
+    if p.is_symlink() or not p.is_file():
+        raise RuntimeError("Log is unavailable.")
+    with p.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 128 * 1024))
+        return f.read().decode("utf-8", "replace")
+
+def clear():
+    lock = take_lock()
+    count = 0
+    try:
+        for p in LOGS.iterdir():
+            if p.suffix in (".json", ".log") and RUN_ID.fullmatch(p.stem) and not p.is_symlink() and p.is_file():
+                p.unlink()
+                count += 1
+    finally:
+        os.close(lock)
+    return {"removed": count}
+
+def redact(text):
+    text = re.sub(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@", r"\1***:***@", text)
+    return re.sub(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)\s*=\s*[^\s'\"]+", r"\1=REDACTED", text)
+
+def command_block(_name, argv, timeout=60):
+    shown = "$ " + " ".join(shlex.quote(str(x)) for x in argv)
+    try:
+        rc, output = capture(argv, timeout, EXTRACT_LIMIT)
+        text = shown + f"\n[exit {rc}]\n" + redact(output)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        text = shown + f"\n[unavailable: {e}]\n"
+    return text if text.endswith("\n") else text + "\n"
+
+def file_block(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        text = f"(unavailable: {e})"
+    return f"# {path}\n" + redact(text).rstrip() + "\n"
+
+def apt_sources_text():
+    paths = [Path("/etc/apt/sources.list")]
+    source_dir = Path("/etc/apt/sources.list.d")
+    if source_dir.is_dir():
+        paths.extend(sorted(source_dir.glob("*.list")) + sorted(source_dir.glob("*.sources")))
+    blocks = []
+    for path in paths:
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            match = re.match(r"^(?:deb(?:-src)?\s+(?:\[[^\]]*\]\s+)?|URIs:\s*)(.*)$", line.strip())
+            if not match:
+                continue
+            for word in match[1].split():
+                try:
+                    uri = urllib.parse.urlsplit(word)
+                    if uri.scheme in ("http", "https") and uri.hostname:
+                        blocks.append(f"{path.name}\t{uri.scheme}://{uri.hostname}\n")
+                except ValueError:
+                    continue
+    return "".join(sorted(set(blocks))) or "(no readable HTTP(S) APT origins)\n"
+
+def tree_lines(base, max_depth, skip_top=()):
+    base = Path(base)
+    lines = [f"# {base} (max depth {max_depth}; names only)"]
+    if base.is_symlink() or not base.is_dir():
+        return "\n".join(lines + ["(unavailable)"]) + "\n"
+    count = 0
+    device = base.stat().st_dev
+    for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        try:
+            rel = current.relative_to(base)
+        except ValueError:
+            continue
+        depth = 0 if rel == Path(".") else len(rel.parts)
+        if depth == 0 and skip_top:
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_top)
+        if depth >= max_depth:
+            dirnames[:] = []
+        # Stay on the listed filesystem, like find -xdev, so data mounts are not walked.
+        kept = []
+        for name in dirnames:
+            try:
+                if os.lstat(current / name).st_dev == device:
+                    kept.append(name)
+            except OSError:
+                pass
+        dirnames[:] = kept
+        dirnames.sort()
+        filenames.sort()
+        for directory in dirnames:
+            lines.append("d " + str(rel / directory))
+            count += 1
+        for filename in filenames:
+            lines.append("f " + str(rel / filename))
+            count += 1
+        if count >= TREE_LIMIT:
+            lines.append(f"(truncated after {TREE_LIMIT} entries)")
+            break
+    return "\n".join(lines) + "\n"
+
+def folder_structure(home):
+    return "\n".join([
+        tree_lines("/", 2, SKIP_ROOT_DIRS),
+        tree_lines("/etc", 3),
+        tree_lines("/usr/local", 3),
+        tree_lines("/var/log", 2),
+        tree_lines(home, 3),
+    ])
+
+def plugin_list(home):
+    lines = []
+    for base in (Path("/usr/share/cockpit"), Path(home) / ".local/share/cockpit"):
+        if not base.is_dir():
+            continue
+        for plugin in sorted(base.iterdir()):
+            manifest = plugin / "manifest.json"
+            if plugin.is_symlink() or not plugin.is_dir() or manifest.is_symlink() or not manifest.is_file():
+                continue
+            try:
+                data = json.loads(manifest.read_text())
+            except (OSError, ValueError):
+                continue
+            lines.append(f"{base}\t{plugin.name}\t{data.get('version', '')}")
+    return "\n".join(lines) + "\n" if lines else "(no Cockpit plugin manifests found)\n"
+
+def comparison_inventory(home):
+    """Stable records keyed by identifier; unavailable sections carry an explicit error."""
+    inventory = {"schema": 1, "os": osinfo(), "kernel": os.uname().release,
+                 "architecture": os.uname().machine, "sections": {}}
+    commands = {
+        "packages": (["dpkg-query", "-W", "-f=${binary:Package}\t${db:Status-Status}\t${Version}\t${Architecture}\n"], 4),
+        "aptManual": (["apt-mark", "showmanual"], 1),
+        "aptHeld": (["apt-mark", "showhold"], 1),
+        "unitFiles": (["systemctl", "list-unit-files", "--no-legend", "--no-pager", "--plain"], 3),
+        "mounts": (["findmnt", "--list", "--noheadings", "--raw", "-o", "TARGET,FSTYPE"], 2),
+        "configuredMounts": (["findmnt", "--fstab", "--list", "--noheadings", "--raw", "-o", "TARGET,FSTYPE"], 2),
+        "routesIPv4": (["ip", "-4", "route", "show", "table", "all"], 0),
+        "routesIPv6": (["ip", "-6", "route", "show", "table", "all"], 0),
+        "locale": (["localectl", "status"], 0),
+        "timeZone": (["timedatectl", "show", "-p", "Timezone", "--value"], 1),
+        "systemTuning": (["sysctl", "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding",
+                          "vm.swappiness", "vm.overcommit_memory", "fs.inotify.max_user_watches",
+                          "fs.file-max", "kernel.pid_max"], 0),
+        "storage": (["lsblk", "--list", "--noheadings", "--raw", "-o", "NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT"], 0),
+    }
+    for key, (argv, columns) in commands.items():
+        try:
+            rc, text = capture(argv, 20, EXTRACT_LIMIT + 1)
+            if rc or len(text) > EXTRACT_LIMIT:
+                raise RuntimeError("Command failed or exceeded the output limit.")
+            rows = [line.split(None, columns)[:columns] if columns else line.split()
+                    for line in text.splitlines() if line.strip()]
+            if key == "packages":
+                rows = [row for row in rows if len(row) == 4 and row[1] == "installed"]
+            inventory["sections"][key] = sorted(rows)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError):
+            inventory["sections"][key] = {"unavailable": argv[0]}
+    inventory["sections"]["aptOrigins"] = apt_sources_text().splitlines()
+    inventory["sections"]["cockpitPlugins"] = plugin_list(home).splitlines()
+    inventory["sections"]["accounts"] = {
+        u.pw_name: {"uid": u.pw_uid, "gid": u.pw_gid, "home": u.pw_dir, "shell": u.pw_shell}
+        for u in pwd.getpwall()
+    }
+    inventory["sections"]["groups"] = {
+        g.gr_name: {"gid": g.gr_gid, "members": sorted(g.gr_mem)} for g in grp.getgrall()
+    }
+    try:
+        rc, output = capture(["findmnt", "--json", "--list", "-o", "TARGET,SOURCE,FSTYPE"], 15, EXTRACT_LIMIT)
+        if rc:
+            raise ValueError("findmnt failed")
+        inventory["sections"]["mountSources"] = sorted(
+            (mount["target"], mount["source"]) for mount in json.loads(output)["filesystems"]
+            if mount["fstype"] == "zfs" or (mount["source"] or "").startswith("/dev/")
+        )
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        inventory["sections"]["mountSources"] = {"unavailable": "findmnt"}
+    try:
+        rc, output = capture(["ip", "-j", "address"], 10, EXTRACT_LIMIT)
+        if rc:
+            raise ValueError("ip failed")
+        inventory["sections"]["network"] = {
+            i["ifname"]: {
+                "mtu": i.get("mtu"), "mac": i.get("address"),
+                "addresses": sorted(f'{a["local"]}/{a["prefixlen"]}' for a in i.get("addr_info", [])),
+            } for i in json.loads(output)
+        }
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        inventory["sections"]["network"] = {"unavailable": "ip"}
+    inventory["sections"]["containerLimits"] = {}
+    for key in ("cpu.max", "cpuset.cpus.effective", "memory.max", "memory.swap.max", "pids.max"):
+        try:
+            inventory["sections"]["containerLimits"][key] = (Path("/sys/fs/cgroup") / key).read_text().strip()
+        except OSError:
+            pass
+    return inventory
+
+def machine_id():
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            value = Path(path).read_text(encoding="ascii").strip().lower()
+        except (OSError, UnicodeError):
+            continue
+        if re.fullmatch(r"[0-9a-f]{32}", value) and value != "0" * 32:
+            return value
+    return None
+
+
+def generate_extract(detailed=False):
+    entry = pwd.getpwuid(os.geteuid())
+    username, home = entry.pw_name, Path(entry.pw_dir)
+    temporary = None
+    try:
+        now = datetime.datetime.now().astimezone()
+        prefix = "system-configuration" if detailed else "system-extract"
+        host = osinfo()
+        identity = {"systemName": host["host"], "machineId": machine_id(),
+                    "createdAt": now.isoformat(timespec="seconds")}
+        hostname = re.sub(r"[^A-Za-z0-9.-]+", "-", host["host"])[:64].strip(".-") or "unknown-host"
+        name = (f"{prefix}-{hostname}_{identity['machineId'] or 'unknown-id'}_"
+                f"{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.tar.gz")
+        sections = [
+            ("os-release.txt", "Operating system identification", file_block("/etc/os-release")),
+            ("uname.txt", "Kernel and architecture", command_block("uname", ["uname", "-a"])),
+            ("uptime.txt", "Uptime and load", command_block("uptime", ["uptime"])),
+            ("cpu.txt", "CPU information", command_block("lscpu", ["lscpu"])),
+            ("memory.txt", "Memory summary", command_block("free", ["free", "-h"])),
+            ("memory-detailed.txt", "Kernel memory detail", file_block("/proc/meminfo")),
+            ("storage-devices.txt", "Block devices", command_block("lsblk", ["lsblk", "-a", "-o", "NAME,MODEL,SIZE,TYPE,FSTYPE,MOUNTPOINTS"])),
+            ("filesystem-usage.txt", "Filesystem usage", command_block("df", [
+                "df", "-h", "--output=fstype,size,used,avail,pcent,target"])),
+            ("mounts.txt", "Mount targets and types", command_block("findmnt", ["findmnt", "-o", "TARGET,FSTYPE"])),
+            ("network-addresses.txt", "Network addresses", command_block("ip address", ["ip", "-brief", "address"])),
+            ("network-routes.txt", "Network routes", command_block("ip route", ["ip", "route"])),
+            ("network-listen.txt", "Listening sockets", command_block("ss", ["ss", "-tulpn"])),
+            ("services-running.txt", "Running services", command_block("systemctl services", ["systemctl", "list-units", "--type=service", "--state=running", "--no-pager"])),
+            ("services-all.txt", "All loaded services", command_block("systemctl all services", ["systemctl", "list-units", "--type=service", "--all", "--no-pager"])),
+            ("timers.txt", "Systemd timers", command_block("systemctl timers", ["systemctl", "list-timers", "--all", "--no-pager"])),
+            ("users-groups.txt", "Account and group metadata", "\n".join(
+                [f"{u.pw_name}\t{u.pw_uid}\t{u.pw_gid}\t{u.pw_dir}\t{u.pw_shell}" for u in pwd.getpwall()]
+                + [f"{g.gr_name}\t{g.gr_gid}\t{','.join(g.gr_mem)}" for g in grp.getgrall()]) + "\n"),
+            ("installed-packages.txt", "Installed Debian packages", command_block("dpkg-query", ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Architecture}\t${Status}\n"])),
+            ("package-selections.txt", "DPKG package selections", command_block("dpkg selections", ["dpkg", "--get-selections"])),
+            ("held-packages.txt", "APT held packages", command_block("apt-mark", ["apt-mark", "showhold"])),
+            ("apt-sources.txt", "APT origin hosts (credentials, paths and options omitted)", apt_sources_text()),
+            ("snap-packages.txt", "Snap packages", command_block("snap", ["snap", "list"]) if shutil.which("snap") else "# snap\n(snap command not installed)\n"),
+            ("flatpak-packages.txt", "Flatpak packages", command_block("flatpak", ["flatpak", "list"]) if shutil.which("flatpak") else "# flatpak\n(flatpak command not installed)\n"),
+            ("python-packages.txt", "Python packages", command_block("pip", ["python3", "-m", "pip", "list", "--format=columns"]) if shutil.which("pip3") else "# pip\n(pip3 command not installed)\n"),
+            ("node-packages.txt", "Global npm packages", command_block("npm", ["npm", "ls", "-g", "--depth=0"]) if shutil.which("npm") else "# npm\n(npm command not installed)\n"),
+            ("cockpit-plugins.txt", "Installed Cockpit plugins", plugin_list(home)),
+            ("folder-structure.txt", "Folder names", folder_structure(home)),
+        ]
+        if detailed:
+            sections.extend([
+                ("configuration.json", "Structured comparison inventory",
+                  json.dumps({**comparison_inventory(home), **identity}, indent=2, sort_keys=True) + "\n"),
+                ("COMPARE.txt", "Comparison and replication guide",
+                 "Compare configuration.json from both archives with diff -u.\n"
+                 "Use packages and aptManual for package selection; unitFiles for service enablement;\n"
+                 "and configuredMounts, network, routes and folder-structure.txt for layout.\n"
+                 "This is a read-only inventory. Private configuration, credentials, data,\n"
+                 "application-specific settings and inaccessible paths must be migrated separately.\n"),
+            ])
+        contents = {filename: {"description": description, "text": text} for filename, description, text in sections}
+        digest = lambda text: hashlib.sha256(text.encode("utf-8")).hexdigest()
+        manifest = {
+            **identity,
+            "generator": "cockpit-settings " + VERSION,
+            "user": username,
+            "host": host,
+            "kernel": os.uname().release,
+            "archiveName": name,
+            "files": {filename: {"description": item["description"], "sha256": digest(item["text"])}
+                      for filename, item in contents.items()},
+        }
+        contents["manifest.json"] = {"description": "Archive manifest", "text": json.dumps(manifest, indent=2, sort_keys=True) + "\n"}
+        contents["checksums.sha256"] = {
+            "description": "SHA256 checksums",
+            "text": "".join(f"{digest(item['text'])}  {filename}\n" for filename, item in sorted(contents.items())),
+        }
+        total = sum(len(item["text"].encode("utf-8")) for item in contents.values())
+        if total > EXTRACT_TOTAL_LIMIT:
+            raise RuntimeError("The system extract is too large to archive safely.")
+
+        output_dir = home / EXTRACT_DIR
+        output_dir.mkdir(mode=0o700, exist_ok=True)
+        info = output_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != entry.pw_uid or info.st_mode & 0o077:
+            raise RuntimeError("The extract directory must be a private directory owned by your account (mode 0700).")
+
+        fd, temporary_name = tempfile.mkstemp(prefix=".system-extract-", suffix=".tar.gz", dir=str(output_dir))
+        temporary = Path(temporary_name)
+        with os.fdopen(fd, "wb") as stream, tarfile.open(fileobj=stream, mode="w:gz") as archive:
+            for filename, item in sorted(contents.items()):
+                data = item["text"].encode("utf-8")
+                member = tarfile.TarInfo(filename)
+                member.size, member.mode = len(data), 0o600
+                archive.addfile(member, io.BytesIO(data))
+        final = output_dir / name
+        os.replace(temporary, final)
+        temporary = None
+        return {
+            "name": name,
+            "path": str(final),
+            "size": final.stat().st_size,
+            "sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
+            "createdAt": manifest["createdAt"],
+            "files": sorted(contents),
+            "user": username,
+        }
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+ARCHIVE_NAME = re.compile(
+    r"system-(?:extract|configuration)-(?:[A-Za-z0-9.-]{1,64}_(?:[a-f0-9]{32}|unknown-id)_)?"
+    r"(\d{8}-\d{6})-[0-9a-f]{4,8}\.tar\.gz")
+
+
+def saved_extracts():
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    folder = home / EXTRACT_DIR
+    if not folder.exists():
+        return []
+    entries = []
+    for path in folder.iterdir():
+        if not ARCHIVE_NAME.fullmatch(path.name):
+            continue
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+            entries.append({"name": path.name, "path": str(path), "size": info.st_size})
+    return sorted(entries, key=lambda entry: ARCHIVE_NAME.fullmatch(entry["name"])[1], reverse=True)
+
+
+# ---------- Cockpit pages: list every page Cockpit loads, and remove one ----------
+COCKPIT_SYSTEM_DIRS = (Path("/usr/local/share/cockpit"), Path("/usr/share/cockpit"))
+# Debian packages that are Cockpit itself: their pages can't be removed here.
+COCKPIT_CORE = {"cockpit", "cockpit-bridge", "cockpit-ws", "cockpit-system"}
+# This collection's plugins: removed with install-all.sh, which also handles their services.
+COLLECTION = {"storage-console": "storage-console", "cloud-sync": "cloud-sync", "cockpit-settings": "settings",
+              "cockpit-system": "settings",
+              "disk-usage": "media-manager", "cockpit-plugins": "media-manager", "tailscale": "tailscale"}
+PAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+OVERRIDES = Path("/etc/cockpit")
+OVERRIDE_BACKUPS = STATE / "page-overrides"
+# A condition that is never met: Cockpit (286 and newer) then doesn't load the page at all.
+DISABLED = {"path-exists": "/nonexistent/disabled-by-cockpit-settings"}
+# Written by versions before the rename from Cockpit System; still recognised.
+LEGACY_DISABLED = {"path-exists": "/nonexistent/disabled-by-cockpit-system"}
+# Pages that can't be disabled: Cockpit's start page, and Settings, where pages are enabled again.
+KEEP_ENABLED = {"systemd", "shell", "static", "base1", "cockpit-settings"}
+
+
+def cockpit_account(user):
+    if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", user):
+        raise RuntimeError("Invalid user name.")
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        raise RuntimeError("No such user.") from None
+    if entry.pw_uid == 0:
+        raise RuntimeError("Choose the Cockpit account, not root.")
+    return entry
+
+
+def page_manifest(folder):
+    try:
+        if (folder / "manifest.json").stat().st_size > 256 * 1024:
+            return None
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def page_labels(manifest):
+    labels = []
+    for section in ("menu", "tools", "dashboard"):
+        entries = manifest.get(section)
+        if isinstance(entries, dict):
+            for entry in entries.values():
+                if isinstance(entry, dict) and isinstance(entry.get("label"), str):
+                    labels.append(entry["label"][:80])
+    return labels
+
+
+def dpkg_owner(path):
+    try:
+        out = subprocess.run(["dpkg-query", "-S", str(path)], capture_output=True, text=True, timeout=30,
+                             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    for line in out.stdout.splitlines():
+        packages, _, owned = line.partition(": ")
+        if owned.strip() == str(path):
+            return packages.split(",")[0].split(":")[0].strip() or None
+    return None
+
+
+def page_locations(user):
+    """Folders Cockpit loads pages from for this account, highest priority first."""
+    home = Path(cockpit_account(user).pw_dir)
+    return [("account", home / ".local/share/cockpit"), *(("system", d) for d in COCKPIT_SYSTEM_DIRS)]
+
+
+def find_page(user, name, kinds=("account", "system")):
+    if not isinstance(name, str) or not PAGE_NAME.fullmatch(name):
+        raise RuntimeError("Invalid page name.")
+    for where, base in page_locations(user):
+        folder = base / name
+        if where in kinds and (folder / "manifest.json").exists():
+            return where, base, folder
+    return None
+
+
+def describe_page(where, folder):
+    manifest = page_manifest(folder)
+    if manifest is None:
+        return None
+    labels = page_labels(manifest)
+    if not labels:  # libraries and the shell itself have no menu entry
+        return None
+    owner = dpkg_owner(folder) if where == "system" and not folder.is_symlink() else None
+    if folder.name in COLLECTION:
+        kind = "collection"
+    elif owner in COCKPIT_CORE:
+        kind = "core"
+    elif owner:
+        kind = "package"
+    else:
+        kind = "account" if where == "account" else "files"
+    return {"name": folder.name, "labels": labels, "path": str(folder), "where": where, "owner": owner,
+            "kind": kind, "installer": COLLECTION.get(folder.name), "disabled": page_disabled(folder.name),
+            "canDisable": folder.name not in KEEP_ENABLED}
+
+
+def override_path(name):
+    return OVERRIDES / f"{name}.override.json"
+
+
+def page_disabled(name):
+    try:
+        override = json.loads(override_path(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    conditions = override.get("conditions") or [] if isinstance(override, dict) else []
+    return DISABLED in conditions or LEGACY_DISABLED in conditions
+
+
+def set_page_enabled(user, name, enabled):
+    """Disable a page with a Cockpit override file (/etc/cockpit/NAME.override.json, applies to
+    every account); enabling removes it again, or restores the override that was there before."""
+    found = find_page(user, name)
+    if not found:
+        raise RuntimeError(f"There is no Cockpit page called {name}.")
+    page = describe_page(*found[::2])
+    if not page:
+        raise RuntimeError(f"{name} has no menu entry.")
+    path, backup = override_path(name), OVERRIDE_BACKUPS / f"{name}.override.json"
+    if enabled:
+        if not page["disabled"]:
+            return {**page, "disabled": False}
+        if backup.is_file() and not backup.is_symlink():
+            shutil.copyfile(backup, path)
+            os.chmod(path, 0o644)
+            backup.unlink()
+        else:
+            path.unlink(missing_ok=True)
+        return {**page, "disabled": False}
+    if not page["canDisable"]:
+        raise RuntimeError(f"{', '.join(page['labels'])} can't be disabled: Cockpit or this page needs it.")
+    if page["disabled"]:
+        return page
+    current = {}
+    if path.exists():
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"{path} is not a regular file.")
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise RuntimeError(f"{path} isn't valid JSON; fix or remove it first.") from None
+        if not isinstance(current, dict):
+            raise RuntimeError(f"{path} isn't a JSON object; fix or remove it first.")
+        OVERRIDE_BACKUPS.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copyfile(path, backup)
+    manifest = page_manifest(found[2]) or {}
+    override = dict(current)
+    # Hide every menu, tool and dashboard entry (older Cockpit), and never load it (Cockpit 286+).
+    for section in ("menu", "tools", "dashboard"):
+        if isinstance(manifest.get(section), dict):
+            override[section] = {key: None for key in manifest[section]}
+    override["conditions"] = [*(c for c in (current.get("conditions") or []) if c not in (DISABLED, LEGACY_DISABLED)), DISABLED]
+    OVERRIDES.mkdir(parents=True, exist_ok=True)
+    write_json(path, override)
+    os.chmod(path, 0o644)
+    return {**page, "disabled": True}
+
+
+def cockpit_pages(user):
+    seen, pages = set(), []
+    for where, base in page_locations(user):
+        try:
+            folders = sorted(p for p in base.iterdir() if PAGE_NAME.fullmatch(p.name))
+        except OSError:
+            continue
+        for folder in folders:
+            if folder.name in seen or not (folder / "manifest.json").exists():
+                continue
+            page = describe_page(where, folder)
+            if page:
+                seen.add(folder.name)
+                pages.append(page)
+    return sorted(pages, key=lambda page: page["labels"][0].lower())
+
+
+def apt_removals(package):
+    out = subprocess.run(["apt-get", "-s", "remove", package], capture_output=True, text=True, timeout=120,
+                         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    if out.returncode != 0:
+        raise RuntimeError(f"apt could not plan removing {package}: {out.stderr.strip()[-300:]}")
+    return sorted({m[1] for m in re.finditer(r"^Remv ([^ :]+)", out.stdout, re.M)})
+
+
+def remove_page(user, name, dry_run):
+    found = find_page(user, name)
+    if not found:
+        raise RuntimeError(f"There is no Cockpit page called {name}.")
+    where, base, folder = found
+    page = describe_page(where, folder)
+    if not page:
+        raise RuntimeError(f"{name} has no menu entry to remove.")
+    if page["kind"] == "collection":
+        raise RuntimeError(f"Remove {name} from the plugin list above, which also stops its services.")
+    if page["kind"] == "core":
+        raise RuntimeError(f"{name} is part of Cockpit itself ({page['owner']}) and can't be removed.")
+    if page["kind"] == "package":
+        packages = apt_removals(page["owner"])
+        blocked = sorted(set(packages) & COCKPIT_CORE)
+        if blocked:
+            raise RuntimeError(f"Removing {page['owner']} would also remove {', '.join(blocked)}, which Cockpit needs.")
+        if dry_run:
+            return {**page, "packages": packages}
+        out = subprocess.run(["apt-get", "remove", "-y", page["owner"]], capture_output=True, text=True, timeout=900,
+                             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"})
+        if out.returncode != 0:
+            raise RuntimeError(f"apt could not remove {page['owner']}: {out.stderr.strip()[-300:]}")
+        forget_override(name)
+        return {**page, "packages": packages, "removed": True}
+    if page["kind"] == "account":
+        if dry_run:
+            return {**page, "delete": str(folder)}
+        # Deleted by the account itself, so a planted link can't make root delete elsewhere.
+        deleted = subprocess.run(["runuser", "-u", user, "--", "rm", "-rf", "--", str(folder)],
+                                 capture_output=True, text=True, timeout=120)
+        if deleted.returncode != 0 or folder.exists():
+            raise RuntimeError(f"Could not delete {folder}: {deleted.stderr.strip()[-300:]}")
+    else:
+        if dry_run:
+            return {**page, "delete": str(folder)}
+        if folder.is_symlink():
+            folder.unlink()
+        else:
+            shutil.rmtree(folder)
+    forget_override(name)
+    return {**page, "removed": True}
+
+
+def forget_override(name):
+    """A removed page no longer needs Settings' disable override."""
+    if page_disabled(name):
+        backup = OVERRIDE_BACKUPS / f"{name}.override.json"
+        if backup.is_file() and not backup.is_symlink():
+            shutil.copyfile(backup, override_path(name))
+            backup.unlink()
+        else:
+            override_path(name).unlink(missing_ok=True)
+
+
+# ---------- moving over from the old name, Cockpit System ----------
+LEGACY_DIRS = ((Path("/var/lib/cockpit-system"), STATE), (Path("/var/log/cockpit-system"), LOGS),
+               (Path("/etc/cockpit-system"), OTHER_PATCHER.parent))
+LEGACY_CRON = Path("/etc/cron.d/cockpit-system")
+LEGACY_RUNNER = "/usr/local/sbin/cockpit-system-runner"
+LEGACY_CRON_RE = re.compile(re.escape("# Managed by Cockpit System. Package updates only.\n")
+                            + r"SHELL=/bin/sh\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n"
+                            + r"(\d{1,2}) (\d{1,2}) \* \* \* root " + re.escape(LEGACY_RUNNER) + r" scheduled\n")
+LEGACY_WEB_UNIT = "cockpit-system-web-redirect.service"
+LEGACY_WEB_TABLE = "cockpit_system_web"
+
+
+def merge_folder(old, new):
+    """Move old's contents into new; files new already has are kept and the old copy is left."""
+    if old.is_symlink() or not old.is_dir():
+        return False
+    if not new.exists():
+        new.parent.mkdir(parents=True, exist_ok=True)
+        old.rename(new)
+        return True
+    for child in old.iterdir():
+        target = new / child.name
+        if child.is_dir() and not child.is_symlink() and target.is_dir():
+            merge_folder(child, target)
+        elif not target.exists():
+            child.rename(target)
+    try:
+        old.rmdir()
+    except OSError:
+        pass
+    return True
+
+
+def migrate():
+    """Carry state, schedule, web redirect and Disable overrides over from Cockpit System."""
+    done, problems = [], []
+    for old, new in LEGACY_DIRS:
+        if merge_folder(old, new):
+            done.append(f"{old} moved to {new}")
+    if LEGACY_CRON.exists() and not LEGACY_CRON.is_symlink():
+        m = LEGACY_CRON_RE.fullmatch(LEGACY_CRON.read_text())
+        if m and int(m[1]) <= 59 and int(m[2]) <= 23:
+            if not CRON.exists():
+                schedule("enable", f"{int(m[2]):02d}:{int(m[1]):02d}")
+            LEGACY_CRON.unlink()
+            done.append("daily update schedule moved")
+        else:
+            problems.append(f"{LEGACY_CRON} was changed by hand, so it was left alone")
+    old_unit = Path("/etc/systemd/system") / LEGACY_WEB_UNIT
+    if old_unit.is_file() and not old_unit.is_symlink() and LEGACY_RUNNER in old_unit.read_text():
+        try:
+            enabled = systemctl("is-enabled", LEGACY_WEB_UNIT) == "enabled"
+            subprocess.run(["systemctl", "disable", "--now", LEGACY_WEB_UNIT], env=ENV, capture_output=True, timeout=60)
+            tables = json.loads(web_command(["nft", "-j", "list", "tables"]))["nftables"]
+            if any(t.get("table", {}).get("family") == "inet" and t["table"].get("name") == LEGACY_WEB_TABLE
+                   and t["table"].get("comment") == "Managed by Cockpit System" for t in tables):
+                web_command(["nft", "delete", "table", "inet", LEGACY_WEB_TABLE])
+            old_unit.unlink()
+            web_command(["systemctl", "daemon-reload"])
+            if enabled:
+                web_redirect("enable")
+            done.append("standard web ports redirect moved")
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+            problems.append(f"standard web ports redirect: {error}")
+    old_marker, new_marker = LEGACY_DISABLED["path-exists"], DISABLED["path-exists"]
+    if OVERRIDES.is_dir():
+        for path in sorted(OVERRIDES.glob("*.override.json")):
+            if path.is_symlink():
+                continue
+            text = path.read_text(encoding="utf-8")
+            if old_marker in text:
+                path.write_text(text.replace(old_marker, new_marker), encoding="utf-8")
+                done.append(f"{path.name} kept disabled")
+    return {"done": done, "problems": problems}
+
+
+def main(args):
+    if args in (["extract"], ["configuration"]):
+        print(json.dumps(generate_extract(detailed=args == ["configuration"])))
+        return
+    if args == ["list-extracts"]:
+        print(json.dumps(saved_extracts()))
+        return
+    if os.geteuid() != 0:
+        raise RuntimeError("Administrative access is required.")
+    if args == ["status"]:
+        print(json.dumps(status()))
+    elif len(args) == 2 and args[0] == "web-redirect" and args[1] in ("status", "enable", "disable", "start", "stop"):
+        print(json.dumps(web_redirect(args[1])))
+    elif args == ["updates"]:
+        print(json.dumps(updates_info()))
+    elif args == ["release-availability"]:
+        print(json.dumps(release_availability()))
+    elif len(args) == 2 and args[0] == "self-update":
+        print(json.dumps(self_update(args[1])))
+    elif len(args) == 2 and args[0] == "log":
+        print(read_log(args[1]))
+    elif len(args) == 2 and args[0] == "pages":
+        print(json.dumps(cockpit_pages(args[1])))
+    elif len(args) == 3 and args[0] in ("disable-page", "enable-page"):
+        print(json.dumps(set_page_enabled(args[1], args[2], args[0] == "enable-page")))
+    elif len(args) in (3, 4) and args[0] == "remove-page" and args[3:] in ([], ["--dry-run"]):
+        print(json.dumps(remove_page(args[1], args[2], args[3:] == ["--dry-run"])))
+    elif args == ["migrate"]:
+        print(json.dumps(migrate()))
+    elif args == ["clear"]:
+        print(json.dumps(clear()))
+    elif len(args) in (2, 3) and args[0] == "schedule":
+        schedule(args[1], args[2] if len(args) == 3 else "")
+        print(json.dumps(schedule_info()))
+    elif len(args) == 1 and args[0] in ("update", "upgrade", "preview", "scheduled", "preflight"):
+        job(args[0])
+    elif len(args) == 2 and args[0] == "release":
+        job("release", args[1])
+    else:
+        raise RuntimeError("Invalid operation.")
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
