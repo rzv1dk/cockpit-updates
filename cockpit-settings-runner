@@ -28,7 +28,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.2.10"
+VERSION = "0.2.11"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -1199,6 +1199,687 @@ def migrate():
     return {"done": done, "problems": problems}
 
 
+# ---------- Scheduled tasks: systemd timers and cron jobs ----------
+# New tasks are systemd timers: cockpit-task-NAME.timer runs cockpit-task-NAME.service, which
+# runs the command kept in /etc/cockpit-settings/tasks/NAME.sh as the chosen account, so its
+# output is in the journal. Timers and cron jobs from packages and plugins can be run, paused
+# and resumed but not edited; each account's own crontab can also be edited.
+TASK_PREFIX = "cockpit-task-"
+TASK_UNITS = Path("/etc/systemd/system")
+TASK_SCRIPTS = Path("/etc/cockpit-settings/tasks")
+TASK_MARK = "# Managed by Cockpit Settings: Scheduled tasks."
+TASK_STATE = STATE / "tasks.json"
+CRONTAB_DIR = Path("/var/spool/cron/crontabs")
+SYSTEM_CRON = Path("/etc/crontab")
+CRON_D = Path("/etc/cron.d")
+PAUSED_MARK = "#cockpit-paused# "
+TASK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+ENV_LINE_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+CRON_MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
+               "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *"}
+CRON_NAMES = {name: n for n, name in enumerate(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])}
+CRON_NAMES.update({name: n for n, name in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)})
+DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+# Tasks that belong to a plugin: who owns them and where they are edited.
+PLUGIN_TASKS = [
+    (re.compile(r"cockpit-media-youtube@(.+)\.timer$"), "Media Manager", "YouTube shortcuts for {0}", "/disk-usage/youtube"),
+    (re.compile(r"cockpit-media-tvshows@(.+)\.timer$"), "Media Manager", "TV Shows check for {0}", "/disk-usage/tvshows"),
+]
+
+
+def tool(argv, text=None, timeout=30):
+    """Run a command with the helper's fixed environment."""
+    return subprocess.run(argv, input=text, capture_output=True, text=True, timeout=timeout, env=ENV)
+
+
+def has_systemd():
+    return Path("/run/systemd/system").is_dir()
+
+
+def task_state():
+    try:
+        data = json.loads(TASK_STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_task_state(data):
+    ensure()
+    write_json(TASK_STATE, data)
+
+
+def task_id(*parts):
+    return ":".join(parts)
+
+
+# --- cron schedules ---
+
+def cron_field(text, low, high):
+    """The values a cron field allows: lists, ranges, steps and names."""
+    values = set()
+    for part in text.lower().split(","):
+        base, slash, step_text = part.partition("/")
+        step = 1
+        if slash:
+            if not step_text.isdigit() or int(step_text) < 1:
+                raise ValueError(f"bad step in {text}")
+            step = int(step_text)
+        def value(word):
+            number = CRON_NAMES.get(word, int(word) if word.isdigit() else None)
+            if number is None or not low <= number <= high:
+                raise ValueError(f"bad value in {text}")
+            return number
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            start, end = (value(w) for w in base.split("-", 1))
+            if start > end:
+                raise ValueError(f"bad range in {text}")
+        else:
+            start = value(base)
+            end = high if slash else start
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def cron_parse(expr):
+    """The five cron fields as sets, and whether day of month and weekday were both restricted."""
+    expr = CRON_MACROS.get(expr.strip().lower(), expr)
+    fields = expr.split()
+    if len(fields) != 5:
+        raise ValueError("A cron schedule has five fields: minute hour day month weekday.")
+    minute, hour, dom, month, dow = fields
+    weekdays = {d % 7 for d in cron_field(dow, 0, 7)}
+    return (cron_field(minute, 0, 59), cron_field(hour, 0, 23), cron_field(dom, 1, 31), cron_field(month, 1, 12),
+            weekdays, not dom.startswith("*") and not dow.startswith("*"), dom.startswith("*"), dow.startswith("*"))
+
+
+def cron_next(expr, after, count=1):
+    """The next run times (local) of a cron schedule after a local datetime."""
+    minutes, hours, doms, months, weekdays, either, dom_any, dow_any = cron_parse(expr)
+    found, day = [], after.date()
+    start = after.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+    for _ in range(366 * 5):
+        if day.month in months:
+            dom_ok, dow_ok = day.day in doms, (day.isoweekday() % 7) in weekdays
+            if (dom_ok or dow_ok) if either else (dom_ok and dow_ok) if not (dom_any and dow_any) else True:
+                for hour in sorted(hours):
+                    for minute in sorted(minutes):
+                        moment = datetime.datetime(day.year, day.month, day.day, hour, minute)
+                        if moment >= start:
+                            found.append(moment)
+                            if len(found) == count:
+                                return found
+        day += datetime.timedelta(days=1)
+    return found
+
+
+def cron_describe(expr):
+    expr = expr.strip()
+    macro = {"@hourly": "Hourly", "@daily": "Daily at 00:00", "@midnight": "Daily at 00:00", "@weekly": "Weekly on Sun at 00:00",
+             "@monthly": "Monthly on day 1 at 00:00", "@yearly": "Yearly on 1 Jan", "@annually": "Yearly on 1 Jan",
+             "@reboot": "At startup"}.get(expr.lower())
+    if macro:
+        return macro
+    fields = expr.split()
+    if len(fields) != 5:
+        return expr
+    minute, hour, dom, month, dow = fields
+    if minute.startswith("*/") and hour == dom == month == dow == "*":
+        return f"Every {minute[2:]} minutes"
+    if minute.isdigit() and hour == dom == month == dow == "*":
+        return f"Hourly at :{int(minute):02d}"
+    if minute.isdigit() and hour.startswith("*/") and dom == month == dow == "*":
+        return f"Every {hour[2:]} hours at :{int(minute):02d}"
+    if minute.isdigit() and hour.isdigit() and month == "*":
+        at = f"{int(hour):02d}:{int(minute):02d}"
+        if dom == dow == "*":
+            return f"Daily at {at}"
+        if dom == "*" and re.fullmatch(r"[0-7a-z,-]+", dow.lower()):
+            try:
+                names = ", ".join(DAYS[d % 7] for d in sorted({d % 7 for d in cron_field(dow, 0, 7)}))
+                return f"Weekly on {names} at {at}"
+            except ValueError:
+                return expr
+        if dow == "*" and dom.isdigit():
+            return f"Monthly on day {int(dom)} at {at}"
+    return expr
+
+
+def epoch(moment):
+    return int(time.mktime(moment.timetuple())) if moment else None
+
+
+# --- cron files ---
+
+def cron_lines(text, source, owner):
+    """Jobs in a cron file: system files name the account on each line; crontabs don't."""
+    jobs, env, comment, seen, block = [], {}, "", {}, 0
+    for number, raw in enumerate(text.splitlines()):
+        line, paused = raw.strip(), False
+        if owner and line.startswith(PAUSED_MARK.strip()):
+            line, paused = line[len(PAUSED_MARK.strip()):].strip(), True
+        if not line:
+            comment, block = "", 0
+            continue
+        if line.startswith("#"):
+            comment, block = line.lstrip("# ").strip(), block + 1
+            continue
+        match = ENV_LINE_RE.match(line)
+        if match and not re.match(r"[@*0-9]", line):
+            env[match[1]] = match[2].strip().strip('"').strip("'")
+            continue
+        fields = line.split(None, 1 if line.startswith("@") else 5)
+        if line.startswith("@"):
+            if len(fields) < 2:
+                continue
+            schedule, rest = fields[0], fields[1]
+        else:
+            if len(fields) < 6:
+                continue
+            schedule, rest = " ".join(fields[:5]), fields[5]
+        user = owner
+        if not owner:
+            parts = rest.split(None, 1)
+            if len(parts) < 2:
+                continue
+            user, rest = parts
+        digest = hashlib.sha1(raw.encode()).hexdigest()[:12]
+        seen[digest] = seen.get(digest, 0) + 1
+        # A single comment line right above a job names it (Cloud Sync writes them); longer
+        # comment blocks are explanations or examples.
+        jobs.append({"line": number, "raw": raw, "schedule": schedule, "user": user, "command": rest,
+                     "comment": comment if block == 1 and len(comment) <= 80 else "", "env": dict(env), "paused": paused,
+                     "id": task_id("crontab" if owner else "cron", owner or str(source), digest, str(seen[digest]))})
+        comment, block = "", 0
+    return jobs
+
+
+def cron_name(job):
+    if job["comment"]:
+        return job["comment"]
+    folder = re.search(r"run-parts\s+(?:--\S+\s+)*(/etc/cron\.(\w+))", job["command"])
+    if folder:
+        return f"{folder[2].capitalize()} scripts in {folder[1]}"
+    return re.sub(r"\s+", " ", job["command"])[:70]
+
+
+def crontab_users():
+    try:
+        return sorted(p.name for p in CRONTAB_DIR.iterdir() if p.is_file() and not p.name.startswith("."))
+    except OSError:
+        return []
+
+
+def read_crontab(user):
+    done = tool(["crontab", "-l", "-u", user])
+    return done.stdout if done.returncode == 0 else ""
+
+
+def cron_files():
+    files = [SYSTEM_CRON] if SYSTEM_CRON.is_file() else []
+    try:
+        # cron ignores files in cron.d whose names contain anything but letters, digits, - and _.
+        files += sorted(p for p in CRON_D.iterdir() if p.is_file() and re.fullmatch(r"[A-Za-z0-9_-]+", p.name))
+    except OSError:
+        pass
+    return files
+
+
+def cron_tasks(now):
+    tasks = []
+    for path in cron_files():
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        for job in cron_lines(text, path, None):
+            owner, link, name = None, None, cron_name(job)
+            if path.parent == CRON_D and not job["comment"] and "run-parts" not in job["command"]:
+                name = path.name  # a package's cron file, named after the package
+            if path == CRON:
+                owner, link, name = "Settings", "#/schedule", "Automatic package updates"
+            elif path.name == "cloud-sync":
+                owner, link = "Cloud Sync", "/cloud-sync"
+            tasks.append(cron_task(job, now, owner, link, name, str(path), editable=False))
+    for user in crontab_users():
+        for job in cron_lines(read_crontab(user), None, user):
+            tasks.append(cron_task(job, now, None, None, cron_name(job), f"crontab of {user}", editable=True))
+    return tasks
+
+
+def cron_task(job, now, owner, link, name, source, editable):
+    try:
+        upcoming = [] if job["paused"] or job["schedule"].lower() == "@reboot" else cron_next(job["schedule"], now)
+        valid = True
+    except ValueError:
+        upcoming, valid = [], False
+    return {"id": job["id"], "kind": "cron", "name": name[:120], "description": job["comment"][:200],
+            "command": job["command"][:2000], "user": job["user"], "schedule": job["schedule"],
+            "when": cron_describe(job["schedule"]) if valid else f"{job['schedule']} (not understood)",
+            "next": epoch(upcoming[0]) if upcoming else None, "last": None, "result": None,
+            "enabled": not job["paused"], "paused": job["paused"], "owner": owner, "link": link, "source": source, "createdHere": False,
+            "can": {"run": has_systemd(), "pause": editable, "edit": editable, "delete": editable, "output": has_systemd()}}
+
+
+# --- systemd timers ---
+
+def unit_properties(units, props):
+    if not units:
+        return {}
+    done = tool(["systemctl", "show", "--timestamp=unix", "--no-pager", "-p", ",".join(props), *units], timeout=60)
+    blocks, current = [], {}
+    for line in done.stdout.splitlines() + [""]:
+        if not line:
+            if current:
+                blocks.append(current)
+            current = {}
+            continue
+        key, _, value = line.partition("=")
+        current[key] = f"{current[key]}\n{value}" if key in current else value  # Timers* repeat per entry
+    return {b.get("Id"): b for b in blocks if b.get("Id")}
+
+
+def unix_time(value):
+    match = re.fullmatch(r"@(\d+)", (value or "").strip())
+    return int(match[1]) if match and int(match[1]) > 0 else None
+
+
+def calendar_text(value):
+    calendars = re.findall(r"OnCalendar=([^;]+?)\s*;", value or "")
+    monotonic = re.findall(r"(On[A-Za-z]+USec)=([^;]+?)\s*;", value or "")
+    return calendars, monotonic
+
+
+def calendar_describe(expr):
+    expr = expr.strip()
+    hours = re.fullmatch(r"\*-\*-\* (\d{2}(?:,\d{2})+):(\d{2}):00", expr)
+    if hours:
+        return "Daily at " + ", ".join(f"{h}:{hours[2]}" for h in hours[1].split(","))
+    match = re.fullmatch(r"(?:([A-Z][a-z]{2}(?:[,.][A-Z][a-z]{2})*) )?\*-\*-(\*|\d{2}) (\*|\d{2}(?:/\d+)?):(\d{2}(?:/\d+)?):00", expr)
+    if not match:
+        return expr
+    days, dom, hour, minute = match.groups()
+    if hour == "*" and "/" in minute and minute.startswith("00/") and not days and dom == "*":
+        return f"Every {int(minute[3:])} minutes"
+    if hour == "*" and minute.isdigit() and not days and dom == "*":
+        return f"Hourly at :{minute}"
+    if "/" in hour and hour.startswith("00/") and minute.isdigit() and not days and dom == "*":
+        return f"Every {int(hour[3:])} hours at :{minute}"
+    if hour.isdigit() and minute.isdigit():
+        at = f"{hour}:{minute}"
+        if days and dom == "*":
+            return f"Weekly on {days.replace(',', ', ')} at {at}"
+        if dom != "*" and not days:
+            return f"Monthly on day {int(dom)} at {at}"
+        if dom == "*" and not days:
+            return f"Daily at {at}"
+    return expr
+
+
+def monotonic_describe(name, value):
+    return {"OnBootUSec": f"{value} after startup", "OnStartupUSec": f"{value} after startup",
+            "OnUnitActiveUSec": f"Every {value}", "OnUnitInactiveUSec": f"{value} after the last run ends",
+            "OnActiveUSec": f"{value} after the timer starts"}.get(name, f"{name}={value}")
+
+
+def timer_tasks():
+    if not has_systemd():
+        return []
+    listed = json.loads(tool(["systemctl", "list-timers", "--all", "--output=json", "--no-pager"]).stdout or "[]")
+    files = json.loads(tool(["systemctl", "list-unit-files", "--type=timer", "--output=json", "--no-pager"]).stdout or "[]")
+    names = {t["unit"] for t in listed if isinstance(t, dict) and t.get("unit")}
+    names |= {f["unit_file"] for f in files if isinstance(f, dict) and not f.get("unit_file", "").endswith("@.timer")}
+    names |= set(task_state().get("paused", {}))
+    names = sorted(n for n in names if n.endswith(".timer"))
+    timers = unit_properties(names, ["Id", "Description", "Unit", "TimersCalendar", "TimersMonotonic", "UnitFileState",
+                                     "ActiveState", "LastTriggerUSec", "Persistent", "LoadState"])
+    services = unit_properties(sorted({t.get("Unit") for t in timers.values() if t.get("Unit")}),
+                               ["Id", "Description", "ExecStart", "Result", "User", "ActiveState", "ExecMainStatus",
+                                "ExecMainStartTimestamp"])
+    nexts = {t["unit"]: t.get("next") for t in listed if isinstance(t, dict)}
+    paused = task_state().get("paused", {})
+    tasks = []
+    for name in names:
+        timer = timers.get(name)
+        if not timer or timer.get("LoadState") not in ("loaded", None):
+            continue
+        service = services.get(timer.get("Unit"), {})
+        calendars = calendar_text(timer.get("TimersCalendar"))[0]
+        monotonic = calendar_text(timer.get("TimersMonotonic"))[1]
+        when = [calendar_describe(c) for c in calendars] + [monotonic_describe(*m) for m in monotonic]
+        created = name.startswith(TASK_PREFIX)
+        owner, link, title = None, None, (service.get("Description") or timer.get("Description") or name)
+        for pattern, plugin, label, route in PLUGIN_TASKS:
+            match = pattern.fullmatch(name)
+            if match:
+                owner, link, title = plugin, route, label.format(match[1])
+        state = timer.get("UnitFileState", "")
+        enabled = timer.get("ActiveState") == "active" and name not in paused
+        command = ""
+        match = re.search(r"argv\[\]=([^;]*);", service.get("ExecStart", ""))
+        if match:
+            command = match[1].strip()
+        if created:
+            script = TASK_SCRIPTS / f"{name[len(TASK_PREFIX):-len('.timer')]}.sh"
+            try:
+                command = script.read_text().split("\n", 2)[2].rstrip("\n") if script.is_file() else command
+            except (OSError, IndexError):
+                pass
+        result = service.get("Result")
+        # The last run: by the timer, or started by hand (Run now), whichever is later.
+        last = max(filter(None, [unix_time(timer.get("LastTriggerUSec")), unix_time(service.get("ExecMainStartTimestamp"))]), default=None)
+        tasks.append({
+            "id": task_id("timer", name), "kind": "timer", "name": title[:120], "unit": name,
+            "description": (timer.get("Description") or "")[:200] if created else "",
+            "command": command[:2000], "user": service.get("User") or "root",
+            "schedule": "; ".join(calendars + [f"{m[0]}={m[1]}" for m in monotonic]),
+            "when": "; ".join(when) or "Started by another unit",
+            "next": (nexts.get(name) // 1000000) if isinstance(nexts.get(name), int) and nexts.get(name) else None,
+            "last": last,
+            "result": "running" if service.get("ActiveState") == "activating"
+                      else None if not last
+                      else "success" if result == "success" else "failed" if result else None,
+            "enabled": enabled, "paused": name in paused, "owner": "Settings" if created else owner, "link": link,
+            "source": f"{TASK_UNITS}/{name}" if created else name, "createdHere": created,
+            "persistent": timer.get("Persistent") == "yes",
+            "can": {"run": True, "pause": state in ("enabled", "disabled") or name in paused,
+                    "edit": created, "delete": created, "output": True},
+        })
+    return tasks
+
+
+def task_accounts():
+    accounts = ["root"]
+    for entry in pwd.getpwall():
+        if 1000 <= entry.pw_uid < 60000 and not entry.pw_shell.endswith(("nologin", "false")):
+            accounts.append(entry.pw_name)
+    return accounts
+
+
+def list_tasks():
+    now = datetime.datetime.now()
+    tasks = timer_tasks() + cron_tasks(now)
+    runs = task_state().get("runs", {})
+    for task in tasks:
+        run = runs.get(task["id"])
+        if run and task["kind"] == "cron":
+            task["last"], task["result"] = run.get("at"), run_result(run.get("unit"))
+    return {"tasks": tasks, "accounts": task_accounts(), "systemd": has_systemd(),
+            "cron": bool(cron_files()) or CRONTAB_DIR.is_dir()}
+
+
+def run_result(unit):
+    """How a Run now went: from systemd while the unit is known, else from its journal (systemd
+    forgets finished one-off runs)."""
+    if not unit:
+        return None
+    props = unit_properties([unit], ["Id", "Result", "ActiveState", "LoadState"]).get(unit, {})
+    if props.get("ActiveState") in ("active", "activating"):
+        return "running"
+    if props.get("LoadState") == "loaded" and props.get("Result"):
+        return "success" if props["Result"] == "success" else "failed"
+    tail = tool(["journalctl", "-u", unit, "-n", "20", "--no-pager", "-o", "cat"], timeout=30).stdout
+    if "Failed with result" in tail or re.search(r"status=[1-9]", tail):
+        return "failed"
+    return "success" if "Deactivated successfully" in tail or "Succeeded" in tail else None
+
+
+def find_task(identifier):
+    for task in list_tasks()["tasks"]:
+        if task["id"] == identifier:
+            return task
+    raise RuntimeError("That task no longer exists. Reload the list.")
+
+
+# --- actions ---
+
+def task_run(identifier):
+    task = find_task(identifier)
+    if not task["can"]["run"]:
+        raise RuntimeError("This task can't be run from here.")
+    if task["kind"] == "timer":
+        service = unit_properties([task["unit"]], ["Id", "Unit"]).get(task["unit"], {}).get("Unit")
+        done = tool(["systemctl", "start", "--no-block", service or task["unit"].replace(".timer", ".service")])
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "systemd refused to start it.")
+        return {"started": service}
+    entry = next(j for j in cron_entries() if j["id"] == identifier)
+    unit = f"cockpit-task-run-{hashlib.sha1(identifier.encode()).hexdigest()[:10]}-{int(time.time())}"
+    argv = ["systemd-run", "--unit", unit, "--collect", "--quiet", "--uid", entry["user"],
+            "--property", "WorkingDirectory=~"]
+    env = {"SHELL": "/bin/sh", "PATH": "/usr/bin:/bin", **entry["env"]}
+    for key, value in env.items():
+        argv += ["--setenv", f"{key}={value}"]
+    command = entry["command"]
+    if "%" in command:  # cron turns the first unescaped % into the start of standard input
+        command = re.split(r"(?<!\\)%", command, 1)[0]
+    done = tool(argv + ["/bin/sh", "-c", command.replace("\\%", "%")])
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd-run refused to start it.")
+    data = task_state()
+    data.setdefault("runs", {})[identifier] = {"unit": f"{unit}.service", "at": int(time.time())}
+    save_task_state(data)
+    return {"started": f"{unit}.service"}
+
+
+def cron_entries():
+    entries = []
+    for path in cron_files():
+        try:
+            entries += cron_lines(path.read_text(errors="replace"), path, None)
+        except OSError:
+            pass
+    for user in crontab_users():
+        entries += cron_lines(read_crontab(user), None, user)
+    return entries
+
+
+def task_output(identifier):
+    task = find_task(identifier)
+    if task["kind"] == "timer":
+        unit = unit_properties([task["unit"]], ["Id", "Unit"]).get(task["unit"], {}).get("Unit") or task["unit"]
+    else:
+        unit = task_state().get("runs", {}).get(identifier, {}).get("unit")
+        if not unit:
+            return {"unit": None, "text": "Cron keeps no output. Use Run now to run it once and see its output here, "
+                                          "or have the command write to a log file."}
+    done = tool(["journalctl", "-u", unit, "-n", "300", "--no-pager", "-o", "short-iso"], timeout=60)
+    text = done.stdout.strip()
+    return {"unit": unit, "text": text if text and not text.startswith("-- No entries") else "No output recorded yet."}
+
+
+def set_task_paused(identifier, paused):
+    task = find_task(identifier)
+    if not task["can"]["pause"]:
+        raise RuntimeError("This task can't be paused from here.")
+    if task["kind"] == "timer":
+        data = task_state()
+        if paused:
+            done = tool(["systemctl", "disable", "--now", task["unit"]])
+            data.setdefault("paused", {})[task["unit"]] = {"at": int(time.time())}
+        else:
+            done = tool(["systemctl", "enable", "--now", task["unit"]])
+            data.setdefault("paused", {}).pop(task["unit"], None)
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "systemd refused the change.")
+        save_task_state(data)
+        return {"paused": paused}
+    user = identifier.split(":")[1]
+    rewrite_crontab(user, identifier, lambda raw: (PAUSED_MARK + raw.lstrip()) if paused
+                    else raw.strip()[len(PAUSED_MARK.strip()):].strip())
+    return {"paused": paused}
+
+
+def rewrite_crontab(user, identifier, change):
+    """Change or (change returns None) remove one line of an account's crontab, through crontab
+    itself, which checks the result."""
+    text = read_crontab(user)
+    lines = text.splitlines()
+    job = next((j for j in cron_lines(text, None, user) if j["id"] == identifier), None)
+    if not job:
+        raise RuntimeError("That cron job changed since the list was loaded. Reload the list.")
+    replacement = change(lines[job["line"]])
+    first = job["line"]
+    if replacement is None and job["comment"] and first and lines[first - 1].strip().lstrip("# ").strip() == job["comment"]:
+        first -= 1  # the job's name comment goes with it
+    lines[first:job["line"] + 1] = [] if replacement is None else [replacement]
+    done = tool(["crontab", "-u", user, "-"], text="\n".join(lines) + "\n")
+    if done.returncode:
+        raise RuntimeError("crontab refused the change: " + (done.stderr.strip() or "unknown error"))
+
+
+def task_delete(identifier):
+    task = find_task(identifier)
+    if not task["can"]["delete"]:
+        raise RuntimeError("Only tasks created here and accounts' own cron jobs can be deleted.")
+    if task["kind"] == "cron":
+        rewrite_crontab(identifier.split(":")[1], identifier, lambda raw: None)
+        return {"deleted": task["name"]}
+    name = task["unit"][len(TASK_PREFIX):-len(".timer")]
+    tool(["systemctl", "disable", "--now", task["unit"]])
+    for path in (TASK_UNITS / f"{TASK_PREFIX}{name}.timer", TASK_UNITS / f"{TASK_PREFIX}{name}.service",
+                 TASK_SCRIPTS / f"{name}.sh"):
+        path.unlink(missing_ok=True)
+    tool(["systemctl", "daemon-reload"])
+    data = task_state()
+    data.get("paused", {}).pop(task["unit"], None)
+    save_task_state(data)
+    return {"deleted": task["name"]}
+
+
+def calendar_for(schedule):
+    """systemd's OnCalendar from the schedule picker."""
+    kind = schedule.get("kind")
+    at = schedule.get("time", "")
+    if kind in ("daily", "weekly", "monthly") and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", at):
+        raise RuntimeError("Choose a time, like 02:30.")
+    if kind == "minutes":
+        every = schedule.get("every")
+        if every not in (5, 10, 15, 20, 30):
+            raise RuntimeError("Choose every 5, 10, 15, 20 or 30 minutes.")
+        return f"*:0/{every}"
+    if kind == "hours":
+        every, minute = schedule.get("every"), schedule.get("minute", 0)
+        if every not in (1, 2, 3, 4, 6, 8, 12) or type(minute) is not int or not 0 <= minute <= 59:
+            raise RuntimeError("Choose every 1, 2, 3, 4, 6, 8 or 12 hours, at a minute from 0 to 59.")
+        return f"*-*-* 0/{every}:{minute:02d}:00"
+    if kind == "daily":
+        return f"*-*-* {at}:00"
+    if kind == "weekly":
+        days = schedule.get("days")
+        if not isinstance(days, list) or not days or any(d not in DAYS for d in days):
+            raise RuntimeError("Choose at least one day of the week.")
+        ordered = [d for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] if d in days]
+        return f"{','.join(ordered)} *-*-* {at}:00"
+    if kind == "monthly":
+        day = schedule.get("day")
+        if type(day) is not int or not 1 <= day <= 28:
+            raise RuntimeError("Choose a day of the month from 1 to 28.")
+        return f"*-*-{day:02d} {at}:00"
+    if kind == "custom":
+        expr = schedule.get("calendar")
+        if not isinstance(expr, str) or not 1 <= len(expr) <= 200 or "\n" in expr:
+            raise RuntimeError("Enter a systemd calendar expression, like Mon..Fri 08:00.")
+        return expr.strip()
+    raise RuntimeError("Choose how often it runs.")
+
+
+def calendar_preview(expr, count=3):
+    """Check a calendar expression with systemd and return its normalised form and next runs."""
+    done = tool(["systemd-analyze", "calendar", f"--iterations={count}", expr])
+    if done.returncode:
+        raise RuntimeError("systemd doesn't understand that schedule: "
+                           + (done.stderr.strip().splitlines() or ["invalid"])[-1])
+    normalised = re.search(r"Normalized form:\s*(.+)", done.stdout)
+    runs = re.findall(r"(?:Next elapse|Iter(?:\.|ation) #\d+):\s*(.+)", done.stdout)
+    return {"calendar": normalised[1].strip() if normalised else expr, "when": calendar_describe(normalised[1]) if normalised else expr,
+            "next": [r.strip() for r in runs if r.strip() != "never"][:count]}
+
+
+def task_preview(request):
+    if request.get("cron") is not None:
+        expr = request["cron"]
+        if not isinstance(expr, str) or "\n" in expr:
+            raise RuntimeError("Enter a cron schedule.")
+        try:
+            upcoming = cron_next(expr, datetime.datetime.now(), 3)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from None
+        return {"calendar": expr, "when": cron_describe(expr), "next": [m.strftime("%a %Y-%m-%d %H:%M") for m in upcoming]}
+    return calendar_preview(calendar_for(request.get("schedule") or {}))
+
+
+def task_save(request):
+    """Create or change a task. New tasks are systemd timers; an account's cron job can be changed in place."""
+    identifier = request.get("id")
+    command = request.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > 8000 or "\0" in command:
+        raise RuntimeError("Enter the command to run (up to 8000 characters).")
+    if identifier and identifier.startswith("crontab:"):
+        task = find_task(identifier)
+        if not task["can"]["edit"]:
+            raise RuntimeError("This cron job can't be edited here.")
+        expr = request.get("cron")
+        if not isinstance(expr, str) or "\n" in command or "\n" in expr:
+            raise RuntimeError("A cron job is one line: a schedule and a command.")
+        if expr.strip().lower() != "@reboot":
+            try:
+                cron_parse(expr)
+            except ValueError as error:
+                raise RuntimeError(str(error)) from None
+        rewrite_crontab(identifier.split(":")[1], identifier,
+                        lambda raw: (PAUSED_MARK if not task["enabled"] else "") + f"{expr.strip()} {command.strip()}")
+        return {"saved": task["name"]}
+    if not has_systemd():
+        raise RuntimeError("New tasks need systemd, which isn't running here.")
+    name = request.get("name")
+    if identifier:
+        task = find_task(identifier)
+        if not task["can"]["edit"]:
+            raise RuntimeError("Only tasks created here can be edited.")
+        name = task["unit"][len(TASK_PREFIX):-len(".timer")]
+    elif not isinstance(name, str) or not TASK_NAME_RE.fullmatch(name):
+        raise RuntimeError("Name it with lowercase letters, numbers and dashes, like nightly-backup (up to 40).")
+    elif (TASK_UNITS / f"{TASK_PREFIX}{name}.timer").exists():
+        raise RuntimeError(f"A task called {name} already exists.")
+    description = request.get("description") or name
+    if not isinstance(description, str) or len(description) > 200 or re.search(r"[\x00-\x1f%]", description):
+        raise RuntimeError("The description is one line of up to 200 characters, without %.")
+    user = request.get("user") or "root"
+    if user not in task_accounts():
+        raise RuntimeError("Choose root or one of the accounts listed.")
+    calendar = calendar_preview(calendar_for(request.get("schedule") or {}))["calendar"]
+    catch_up = request.get("catchUp") is True
+    enabled = request.get("enabled", True) is not False
+    TASK_SCRIPTS.mkdir(parents=True, exist_ok=True, mode=0o755)
+    script = TASK_SCRIPTS / f"{name}.sh"
+    script.write_text(f"#!/bin/sh\n{TASK_MARK} Task {name}.\n{command.rstrip()}\n")
+    script.chmod(0o755)
+    (TASK_UNITS / f"{TASK_PREFIX}{name}.service").write_text(
+        f"{TASK_MARK}\n[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\nUser={user}\n"
+        f"WorkingDirectory=~\nExecStart=/bin/sh {script}\n")
+    (TASK_UNITS / f"{TASK_PREFIX}{name}.timer").write_text(
+        f"{TASK_MARK}\n[Unit]\nDescription={description}\n\n[Timer]\nOnCalendar={calendar}\n"
+        f"Persistent={'true' if catch_up else 'false'}\n\n[Install]\nWantedBy=timers.target\n")
+    tool(["systemctl", "daemon-reload"])
+    unit = f"{TASK_PREFIX}{name}.timer"
+    done = tool(["systemctl", "enable" if enabled else "disable", "--now", unit])
+    if enabled and done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd refused to start the timer.")
+    if enabled:
+        tool(["systemctl", "restart", unit])  # pick up a changed schedule
+    data = task_state()
+    if enabled:
+        data.get("paused", {}).pop(unit, None)
+    else:
+        data.setdefault("paused", {})[unit] = {"at": int(time.time())}
+    save_task_state(data)
+    return {"saved": name}
+
+
 def main(args):
     if args in (["extract"], ["configuration"]):
         print(json.dumps(generate_extract(detailed=args == ["configuration"])))
@@ -1224,6 +1905,17 @@ def main(args):
         print(json.dumps(set_page_enabled(args[1], args[2], args[0] == "enable-page")))
     elif len(args) in (3, 4) and args[0] == "remove-page" and args[3:] in ([], ["--dry-run"]):
         print(json.dumps(remove_page(args[1], args[2], args[3:] == ["--dry-run"])))
+    elif args == ["tasks"]:
+        print(json.dumps(list_tasks()))
+    elif len(args) == 2 and args[0] in ("task-run", "task-output", "task-pause", "task-resume", "task-delete"):
+        action = {"task-run": task_run, "task-output": task_output, "task-delete": task_delete,
+                  "task-pause": lambda i: set_task_paused(i, True), "task-resume": lambda i: set_task_paused(i, False)}
+        print(json.dumps(action[args[0]](args[1])))
+    elif args in (["task-save"], ["task-preview"]):
+        request = json.loads(sys.stdin.read(64 * 1024) or "{}")
+        if not isinstance(request, dict):
+            raise RuntimeError("Invalid request.")
+        print(json.dumps(task_save(request) if args == ["task-save"] else task_preview(request)))
     elif args == ["migrate"]:
         print(json.dumps(migrate()))
     elif args == ["clear"]:

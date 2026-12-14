@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.2.10";
+const VERSION = "0.2.11";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -24,6 +24,7 @@ const ICONS = {
     updates: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
     release: '<path d="M12 20V8M6 14l6-6 6 6M5 4h14"/>',
     schedule: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
+    tasks: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M8 14l2 2 4-4"/>',
     logs: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h6"/>',
     plugins: '<path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
@@ -59,6 +60,7 @@ const state = {
     otherRepos: null, otherLatest: {}, otherDraft: "", otherStatus: "",
     extractBusy: false, extractDownloading: false, extractResult: null, extractError: "",
     webRedirect: null, webRedirectError: "", webRedirectBusy: false,
+    tasks: null, tasksError: "", tasksBusy: false, taskFilter: "all", taskSearch: "", taskOutput: null, taskWorking: "",
 };
 function formatBytes(n) {
     if (!Number.isFinite(n) || n < 0) return "unknown size";
@@ -232,7 +234,7 @@ function title(name, description) {
 }
 function warnings(d) {
     return [
-        d && d.version !== VERSION ? banner("bad", `The privileged helper (${d.version || "unknown"}) and web interface (${VERSION}) do not match. Updating operations are disabled until the versions match; use Settings to retry the GitHub update or inspect backups.`) : null,
+        d && d.version !== VERSION ? banner("bad", `The privileged helper (${d.version || "unknown"}) and web interface (${VERSION}) do not match. Updating operations are disabled until the versions match: update Settings in Plugins.`) : null,
         d?.legacyPatchTimer === "active" ? banner("warn", `${d.otherPatcherName || "Another patch job"} is active. It is separate from the Settings plugin and may reboot this server. Enabling another schedule can duplicate updates.`) : null,
         d?.rebootRequired ? banner("warn", "A package has requested a reboot. The Settings plugin does not reboot automatically for routine package updates.") : null,
         d?.running ? banner("info", `Operation running: ${d.running.action}. Open Logs to review its output.`) : null,
@@ -432,6 +434,207 @@ function settingsPage(d) {
                 h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"),
                 ", with the other plugins."))];
 }
+/* ---------- Scheduled tasks ---------- */
+const TASK_FILTERS = { all: "All", here: "Created here", plugins: "Plugins", system: "System", paused: "Paused or off" };
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+async function loadTasks() {
+    if (state.tasksBusy) return;
+    state.tasksBusy = true; render();
+    try { state.tasks = await SYS.tasks(); state.tasksError = "" }
+    catch (e) { state.tasksError = e.message }
+    finally { state.tasksBusy = false; render() }
+}
+const whenText = seconds => {
+    if (!seconds) return "—";
+    const date = new Date(seconds * 1000), today = new Date();
+    const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const days = Math.round((new Date(date).setHours(0, 0, 0, 0) - new Date(today).setHours(0, 0, 0, 0)) / 864e5);
+    const day = days === 0 ? "Today" : days === 1 ? "Tomorrow" : days === -1 ? "Yesterday"
+        : date.toLocaleDateString([], { day: "numeric", month: "short", ...(date.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
+    return h("span", { title: date.toLocaleString() }, `${day} ${time}`);
+};
+function taskMatches(t, f = state.taskFilter, query = state.taskSearch) {
+    if (f === "here" && !t.createdHere) return false;
+    if (f === "plugins" && !(t.owner && !t.createdHere)) return false;
+    if (f === "system" && (t.owner || t.createdHere)) return false;
+    if (f === "paused" && t.enabled) return false;  // paused or off
+    const q = query.trim().toLowerCase();
+    return !q || [t.name, t.command, t.user, t.when, t.source, t.owner].some(v => String(v || "").toLowerCase().includes(q));
+}
+async function taskDo(t, action) {
+    if (action === "delete" && !window.confirm(`Delete "${t.name}"? ${t.kind === "cron" ? "The line is removed from the account's crontab." : "Its timer, service and script are removed."}`)) return;
+    state.taskWorking = `${t.id}:${action}`; render();
+    try {
+        const result = await SYS.taskAction(action, t.id);
+        if (action === "output") { state.taskOutput = { task: t, ...result }; return }
+        toast({ run: `Started ${t.name}. Its output is under Output.`, pause: `Paused ${t.name}.`, resume: `Resumed ${t.name}.`,
+                delete: `Deleted ${t.name}.` }[action]);
+        await loadTasks();
+    } catch (e) { toast(e.message, true) }
+    finally { state.taskWorking = ""; render() }
+}
+function taskRow(t) {
+    const busy = Boolean(state.taskWorking);
+    const working = action => state.taskWorking === `${t.id}:${action}`;
+    const act = (action, label, opts = {}) => button(working(action) ? "Working…" : label, () => void taskDo(t, action), { disabled: busy, ...opts });
+    const result = { success: badge("OK", "ok"), failed: badge("Failed", "bad"), running: badge("Running", "info") }[t.result] || null;
+    return h("tr", { class: t.enabled ? "" : "paused" },
+        h("td", {}, h("div", { class: "name" }, t.name),
+            h("div", { class: "sub mono", title: t.command }, t.command ? t.command.split("\n")[0].slice(0, 120) : ""),
+            h("div", { class: "sub" }, t.owner ? (t.link ? h("a", { href: t.link, onclick: e => { e.preventDefault(); t.link.startsWith("#")
+                ? cockpit.location.go([t.link.slice(2)]) : cockpit.jump(t.link) } }, `Managed by ${t.owner}`) : `Managed by ${t.owner}`) : t.source)),
+        h("td", {}, t.when, h("div", { class: "sub" }, t.kind === "timer" ? "systemd timer" : h("span", {}, "cron ", h("span", { class: "mono" }, t.schedule)), ` · as ${t.user}`)),
+        h("td", {}, h("div", {}, h("span", { class: "sub" }, "Next "), t.enabled ? whenText(t.next) : t.paused ? badge("Paused", "warn") : badge("Off")),
+            h("div", {}, h("span", { class: "sub" }, "Last "), whenText(t.last), result ? [" ", result] : null)),
+        h("td", { class: "act" }, h("div", { class: "row-actions task-actions" },
+            t.can.run ? act("run", "Run now") : slot("Run now"),
+            t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Pause" : t.paused ? "Resume" : "Turn on") : slot("Turn on"),
+            t.can.output ? act("output", "Output") : slot("Output"),
+            t.can.edit ? button("Edit", () => taskEditor(t), { disabled: busy }) : slot("Edit"),
+            t.can.delete ? act("delete", "Delete", { kind: "danger" }) : slot("Delete"))));
+}
+function tasksPage() {
+    const data = state.tasks;
+    const list = (data?.tasks || []).filter(t => taskMatches(t))
+        .sort((a, b) => (b.createdHere - a.createdHere) || ((a.next || 9e12) - (b.next || 9e12)) || a.name.localeCompare(b.name));
+    const counts = Object.fromEntries(Object.keys(TASK_FILTERS).map(f => [f, (data?.tasks || []).filter(t => taskMatches(t, f, "")).length]));
+    const out = state.taskOutput;
+    return [
+        title("Scheduled tasks", "Every systemd timer and cron job on this server, the plugins' schedules among them. Run, pause, see output, and create your own."),
+        state.tasksError ? banner("bad", state.tasksError) : null,
+        data && !data.systemd ? banner("warn", "systemd isn't running here, so only cron jobs are listed and new tasks can't be created.") : null,
+        panel("Tasks",
+            h("div", { class: "toolbar task-toolbar" },
+                h("div", { class: "seg", role: "group", "aria-label": "Show" }, Object.entries(TASK_FILTERS).map(([key, label]) =>
+                    h("button", { type: "button", class: `btn ${state.taskFilter === key ? "on" : ""}`, "aria-pressed": String(state.taskFilter === key),
+                        onclick: () => { state.taskFilter = key; render() } }, `${label} (${counts[key] ?? 0})`))),
+                h("input", { type: "search", placeholder: "Search tasks", value: state.taskSearch, "aria-label": "Search tasks",
+                    oninput: e => { state.taskSearch = e.target.value; const at = e.target.selectionStart; render();
+                        const box = document.querySelector(".task-toolbar input"); box?.focus(); box?.setSelectionRange(at, at) } }),
+                h("span", { class: "spacer" }),
+                button(state.tasksBusy ? "Loading…" : "Refresh", () => void loadTasks(), { disabled: state.tasksBusy }),
+                button("New task", () => taskEditor(null), { kind: "primary", disabled: !data?.systemd })),
+            !data ? h("p", {}, state.tasksBusy ? "Loading scheduled tasks…" : "")
+                : list.length ? h("table", { class: "grid task-table" },
+                    h("colgroup", {}, h("col"), h("col", { class: "c-when" }), h("col", { class: "c-runs" }), h("col", { class: "c-act" })),
+                    h("thead", {}, h("tr", {}, h("th", {}, "Task"), h("th", {}, "Schedule"), h("th", {}, "Runs"), h("th", {}, ""))),
+                    h("tbody", {}, list.map(taskRow)))
+                : h("p", { class: "empty" }, "No scheduled tasks match.")),
+        out ? panel(`Output: ${out.task.name}`,
+            h("p", { class: "help" }, out.unit ? `From the system journal for ${out.unit}, newest last (up to 300 lines).` : ""),
+            h("pre", { class: "install-log task-output" }, out.text),
+            h("div", { class: "toolbar" }, button("Refresh", () => void taskDo(out.task, "output")),
+                button("Close", () => { state.taskOutput = null; render() }))) : null,
+        h("p", { class: "help" }, "Tasks from packages and plugins can be run, paused and resumed here; plugins' tasks are changed on their own pages. New tasks are systemd timers: their command is kept in /etc/cockpit-settings/tasks and their output in the system journal. Paused cron jobs in an account's crontab are kept as comments starting with #cockpit-paused#."),
+    ];
+}
+
+/* The New task / Edit dialog. */
+function taskEditor(t) {
+    const cron = t?.kind === "cron";
+    const accounts = state.tasks?.accounts || ["root"];
+    const input = (attrs) => h("input", { type: "text", ...attrs });
+    const name = input({ value: t ? (t.unit || "").replace(/^cockpit-task-|\.timer$/g, "") : "", placeholder: "nightly-backup", maxlength: 40,
+        disabled: Boolean(t), "aria-label": "Name", pattern: "[a-z0-9][a-z0-9\\-]*" });
+    const description = input({ value: t?.description || "", maxlength: 200, placeholder: "What it does", "aria-label": "Description" });
+    const user = h("select", { "aria-label": "Run as" }, accounts.map(a => h("option", { value: a, selected: (t?.user || "root") === a }, a)));
+    const command = h("textarea", { rows: cron ? 2 : 6, class: "mono", placeholder: cron ? "" : "#!/bin/sh lines, for example:\nrsync -a /srv/data /mnt/backup/", "aria-label": "Command" }, t?.command || "");
+    const preview = h("div", { class: "help task-preview", role: "status" });
+    const kind = h("select", { "aria-label": "How often" },
+        [["minutes", "Every few minutes"], ["hours", "Every few hours"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["custom", "Custom (systemd calendar)"]]
+            .map(([v, l]) => h("option", { value: v }, l)));
+    const every = h("select", { "aria-label": "Every" });
+    const minute = input({ type: "number", class: "short", min: 0, max: 59, value: 0, "aria-label": "At minute" });
+    const at = input({ type: "time", class: "short", value: "02:30", "aria-label": "At" });
+    const day = input({ type: "number", class: "short", min: 1, max: 28, value: 1, "aria-label": "Day of the month" });
+    const days = h("div", { class: "days" }, WEEKDAYS.map(d => h("label", { class: "check" }, h("input", { type: "checkbox", value: d, checked: d === "Mon" }), d)));
+    const custom = input({ placeholder: "Mon..Fri 08:00", "aria-label": "Calendar expression" });
+    const cronExpr = input({ class: "mono", value: t?.schedule || "", placeholder: "30 2 * * *", "aria-label": "Cron schedule" });
+    const catchUp = h("input", { type: "checkbox", checked: t ? t.persistent : true });
+    const enabled = h("input", { type: "checkbox", checked: t ? t.enabled : true });
+    const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
+    const rows = {
+        every: row("Every", every), minute: row("At minute", minute), at: row("At", at),
+        days: row("On", days), day: row("Day of the month", day, h("span", { class: "help" }, "1 to 28, so it runs every month.")),
+        custom: row("Calendar", custom, h("span", { class: "help" }, "A systemd OnCalendar expression, such as Mon..Fri 08:00 or *-*-* 04:00.")),
+    };
+    function schedule() {
+        const k = kind.value;
+        if (k === "minutes") return { kind: k, every: Number(every.value) };
+        if (k === "hours") return { kind: k, every: Number(every.value), minute: Number(minute.value) };
+        if (k === "daily") return { kind: k, time: at.value };
+        if (k === "weekly") return { kind: k, time: at.value, days: [...days.querySelectorAll("input:checked")].map(i => i.value) };
+        if (k === "monthly") return { kind: k, time: at.value, day: Number(day.value) };
+        return { kind: k, calendar: custom.value };
+    }
+    function show() {
+        const k = kind.value;
+        const options = k === "minutes" ? [5, 10, 15, 20, 30] : [1, 2, 3, 4, 6, 8, 12];
+        if (k === "minutes" || k === "hours") {
+            const keep = every.value;
+            every.replaceChildren(...options.map(n => h("option", { value: n }, k === "minutes" ? `${n} minutes` : n === 1 ? "hour" : `${n} hours`)));
+            if (options.map(String).includes(keep)) every.value = keep;
+        }
+        rows.every.hidden = !["minutes", "hours"].includes(k);
+        rows.minute.hidden = k !== "hours";
+        rows.at.hidden = !["daily", "weekly", "monthly"].includes(k);
+        rows.days.hidden = k !== "weekly";
+        rows.day.hidden = k !== "monthly";
+        rows.custom.hidden = k !== "custom";
+        void refreshPreview();
+    }
+    let previewTimer = null;
+    function refreshPreview() {
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(async () => {
+            try {
+                const p = await SYS.taskPreview(cron ? { cron: cronExpr.value } : { schedule: schedule() });
+                preview.classList.remove("bad");
+                preview.replaceChildren(h("strong", {}, p.when), h("br"), `Next: ${p.next.join(", ") || "never"}`);
+            } catch (e) { preview.classList.add("bad"); preview.textContent = e.message }
+        }, 300);
+    }
+    // Start from the task's own schedule when it is one the picker makes.
+    if (t && !cron) {
+        const c = t.schedule;
+        let m;
+        if ((m = c.match(/^\*-\*-\* \*:00\/(\d+):00$/))) { kind.value = "minutes"; show(); every.value = String(Number(m[1])) }
+        else if ((m = c.match(/^\*-\*-\* 00\/(\d+):(\d\d):00$/))) { kind.value = "hours"; show(); every.value = String(Number(m[1])); minute.value = Number(m[2]) }
+        else if ((m = c.match(/^\*-\*-\* (\d\d:\d\d):00$/))) { kind.value = "daily"; at.value = m[1] }
+        else if ((m = c.match(/^([A-Z][a-z]{2}(?:,[A-Z][a-z]{2})*) \*-\*-\* (\d\d:\d\d):00$/))) {
+            kind.value = "weekly"; at.value = m[2]; days.querySelectorAll("input").forEach(i => { i.checked = m[1].split(",").includes(i.value) }) }
+        else if ((m = c.match(/^\*-\*-(\d\d) (\d\d:\d\d):00$/))) { kind.value = "monthly"; day.value = Number(m[1]); at.value = m[2] }
+        else { kind.value = "custom"; custom.value = c }
+    } else if (!t) kind.value = "daily";
+    for (const control of [kind, every, minute, at, day, custom, cronExpr]) control.addEventListener("input", () => kind === control ? show() : void refreshPreview());
+    kind.addEventListener("change", show);
+    days.addEventListener("change", () => void refreshPreview());
+    const form = cron
+        ? h("div", { class: "form" },
+            row("Account", h("span", {}, t.user)),
+            row("Schedule", cronExpr, h("span", { class: "help" }, "Five fields: minute hour day month weekday, or @daily, @hourly…")),
+            row("Command", command),
+            row("", preview))
+        : h("div", { class: "form" },
+            row("Name", name, h("span", { class: "help" }, t ? "A task's name can't be changed." : "Lowercase letters, numbers and dashes.")),
+            row("Description", description),
+            row("Run as", user),
+            row("Command", command, h("span", { class: "help" }, "Runs with /bin/sh; several lines are fine.")),
+            row("How often", kind), rows.every, rows.minute, rows.at, rows.days, rows.day, rows.custom,
+            row("", preview),
+            row("", h("label", { class: "check" }, catchUp, " Catch up a run missed while the server was off")),
+            row("", h("label", { class: "check" }, enabled, " Enabled")));
+    if (!cron) show(); else void refreshPreview();
+    modal(t ? `Edit ${t.name}` : "New task", form, t ? "Save" : "Create", async () => {
+        const request = cron ? { id: t.id, cron: cronExpr.value, command: command.value }
+            : { id: t?.id, name: name.value.trim(), description: description.value.trim(), user: user.value,
+                command: command.value, schedule: schedule(), catchUp: catchUp.checked, enabled: enabled.checked };
+        const saved = await SYS.taskSave(request);
+        toast(t ? `Saved ${t.name}.` : `Created ${saved.saved}.`);
+        await loadTasks();
+    });
+}
+
 /* ---------- Plugins: every Cockpit plugin from this collection in one place ---------- */
 async function loadPlugins() {
     state.pluginsError = "";
@@ -745,10 +948,10 @@ function pluginsPage() {
         state.admin !== true && canInstall ? banner("warn", "Turn on administrative access in Cockpit's top bar to install updates.") : null];
 }
 
-const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, plugins: pluginsPage, settings: settingsPage };
+const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, tasks: tasksPage, plugins: pluginsPage, settings: settingsPage };
 /* Overview stands alone at the top, as in Storage Console and Cloud Sync. */
-const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule", "logs"]], ["System", ["plugins", "settings"]]];
-const labels = { overview: "Overview", updates: "Package Updates", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", plugins: "Plugins", settings: "Settings" };
+const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule", "logs"]], ["System", ["tasks", "plugins", "settings"]]];
+const labels = { overview: "Overview", updates: "Package Updates", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", tasks: "Scheduled tasks", plugins: "Plugins", settings: "Settings" };
 function render() {
     const root = document.getElementById("app");
     if (!root) return;
@@ -781,6 +984,7 @@ function route() {
     // Check GitHub for newer versions whenever the Plugins page is opened.
     if (state.page === "plugins" && !state.pluginsBusy) void checkPluginReleases();
     if (state.page === "plugins" && state.admin === true) void loadCockpitPages();
+    if (state.page === "tasks" && state.admin === true) void loadTasks();
 }
 function watchSuperuser() {
     try {
@@ -791,6 +995,7 @@ function watchSuperuser() {
             if (before !== state.admin) {
                 refresh();
                 if (state.page === "plugins") state.admin === true ? void loadCockpitPages() : (state.cockpitPages = null);
+                if (state.page === "tasks") state.admin === true ? void loadTasks() : (state.tasks = null);
             }
         };
         proxy.wait(update); proxy.addEventListener("changed", update);

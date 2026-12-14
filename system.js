@@ -8,6 +8,21 @@ const SYS = (() => {
             p.then(resolve, e => reject(new Error((e && e.message) || String(e))));
         });
     }
+    /* A runner command that reads a JSON request on standard input. */
+    function runWith(argv, request) {
+        return new Promise((resolve, reject) => {
+            const p = cockpit.spawn(argv, { superuser: "require", err: "message" });
+            p.input(JSON.stringify(request));
+            p.then(resolve, e => reject(new Error((e && e.message) || String(e))));
+        });
+    }
+    const tasks = async () => JSON.parse(await run([RUNNER, "tasks"]));
+    async function taskAction(action, id) {
+        if (!["run", "output", "pause", "resume", "delete"].includes(action) || typeof id !== "string") throw new Error("Invalid task action.");
+        return JSON.parse(await run([RUNNER, `task-${action}`, id]));
+    }
+    const taskSave = async request => JSON.parse(await runWith([RUNNER, "task-save"], request));
+    const taskPreview = async request => JSON.parse(await runWith([RUNNER, "task-preview"], request));
     const status = async () => JSON.parse(await run([RUNNER, "status"]));
     const updates = async () => JSON.parse(await run([RUNNER, "updates"]));
     const releaseAvailability = async () => JSON.parse(await run([RUNNER, "release-availability"]));
@@ -164,5 +179,5 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
     }
     return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect };
+        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview };
 })();

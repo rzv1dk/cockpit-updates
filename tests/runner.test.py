@@ -270,3 +270,58 @@ with tempfile.TemporaryDirectory(prefix="cockpit-settings-migrate-") as folder:
     m.LEGACY_CRON.write_text("0 1 * * * root something-else\n")
     assert m.migrate()["problems"] and m.LEGACY_CRON.exists() and not m.CRON.exists()
 print("Migration from Cockpit System tests passed.")
+
+# Scheduled tasks: the cron reader and the schedule helpers (no real crontab or systemd).
+from datetime import datetime
+def stamps(expr, after, count=1):
+    return [t.strftime("%a %Y-%m-%d %H:%M") for t in m.cron_next(expr, datetime.strptime(after, "%Y-%m-%d %H:%M"), count)]
+assert stamps("*/5 * * * *", "2026-12-15 10:02", 2) == ["Tue 2026-12-15 10:05", "Tue 2026-12-15 10:10"]
+assert stamps("0 9 * * mon-fri", "2026-12-18 10:00") == ["Mon 2026-12-21 09:00"], "skips the weekend"
+assert stamps("@monthly", "2026-12-15 10:00") == ["Fri 2027-01-01 00:00"]
+assert stamps("30 2 1 * sun", "2026-12-15 10:00") == ["Sun 2026-12-20 02:30"], "day or weekday when both are set"
+assert stamps("0 0 29 2 *", "2026-12-15 10:00") == ["Tue 2028-02-29 00:00"]
+for bad in ("61 * * * *", "* * *", "0 25 * * *", "@sometimes", "*/0 * * * *"):
+    try:
+        m.cron_parse(bad)
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError(f"{bad} should be refused")
+assert m.cron_describe("*/5 * * * *") == "Every 5 minutes"
+assert m.cron_describe("30 6 * * *") == "Daily at 06:30"
+assert m.calendar_describe("*-*-* 06,18:00:00") == "Daily at 06:00, 18:00"
+assert m.calendar_describe("Mon,Fri *-*-* 07:15:00") == "Weekly on Mon, Fri at 07:15"
+assert m.calendar_describe("*-*-* 00/6:05:00") == "Every 6 hours at :05"
+assert m.calendar_for({"kind": "minutes", "every": 15}) == "*:0/15"
+assert m.calendar_for({"kind": "daily", "time": "02:30"}) == "*-*-* 02:30:00"
+assert m.calendar_for({"kind": "weekly", "time": "07:15", "days": ["Mon", "Fri"]}) == "Mon,Fri *-*-* 07:15:00"
+assert m.calendar_for({"kind": "monthly", "day": 28, "time": "01:00"}) == "*-*-28 01:00:00"
+for bad in ({"kind": "minutes", "every": 7}, {"kind": "daily", "time": "25:00"}, {"kind": "weekly", "time": "07:15", "days": []},
+            {"kind": "monthly", "day": 31, "time": "01:00"}, {"kind": "custom", "calendar": "x\nOnBootSec=1"}, {"kind": "nope"}):
+    try:
+        m.calendar_for(bad)
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError(f"{bad} should be refused")
+crontab = '''MAILTO=""
+# Say hello
+*/5 * * * * echo hello
+#cockpit-paused# 0 1 * * * backup.sh
+
+# m h dom mon dow command
+# An example of a longer explanation
+17 * * * * cd / && run-parts --report /etc/cron.hourly
+'''
+jobs = m.cron_lines(crontab, "crontab", "tester")
+assert [j["comment"] for j in jobs] == ["Say hello", "", ""], jobs
+assert [j["paused"] for j in jobs] == [False, True, False]
+assert jobs[0]["env"] == {"MAILTO": ""} and jobs[0]["user"] == "tester"
+assert m.cron_name(jobs[2]) == "Hourly scripts in /etc/cron.hourly" and m.cron_name(jobs[1]) == "backup.sh"
+assert len({j["id"] for j in jobs}) == 3
+system = m.cron_lines("# Nightly photos\n15 3 * * * root /usr/bin/true\n", "/etc/cron.d/cloud-sync", None)
+assert system[0]["user"] == "root" and system[0]["comment"] == "Nightly photos"
+props = "Id=x.timer\nTimersMonotonic={ OnUnitActiveUSec=1d ; next_elapse=0 }\nTimersMonotonic={ OnBootUSec=15min ; next_elapse=0 }\n"
+m.tool = lambda argv, text=None, timeout=60: SimpleNamespace(returncode=0, stdout=props, stderr="")
+assert m.calendar_text(m.unit_properties(["x.timer"], ["Id", "TimersMonotonic"])["x.timer"]["TimersMonotonic"])[1] == [("OnUnitActiveUSec", "1d"), ("OnBootUSec", "15min")]
+print("Scheduled tasks tests passed.")

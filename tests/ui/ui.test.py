@@ -39,7 +39,26 @@ const PLUGINS = {plugins: {
     "cloud-sync": {path: "/home/tester/.local/share/cockpit/cloud-sync", version: "1.3.1"},
     "cockpit-settings": {path: "/home/tester/.local/share/cockpit/cockpit-settings", version: "%s"},
     "disk-usage": {path: "/usr/local/share/cockpit/disk-usage", version: "2.5.3"}}, installAll: true};
-window.stubSpawn = (argv) => {
+const NOW = Math.floor(Date.now() / 1000);
+const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
+const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], tasks: [
+    {id: "timer:cockpit-task-nightly-report.timer", kind: "timer", name: "Write a nightly report", unit: "cockpit-task-nightly-report.timer",
+     description: "Write a nightly report", command: "echo report\necho done", user: "tester", schedule: "*-*-* 02:30:00", calendar: "*-*-* 02:30:00",
+     when: "Daily at 02:30", next: NOW + 3600, last: NOW - 80000, result: "success", enabled: true, paused: false, persistent: true,
+     owner: "Settings", link: null, source: "/etc/systemd/system", createdHere: true, can: can(true, true, true, true, true)},
+    {id: "timer:cockpit-media-youtube@tester.timer", kind: "timer", name: "YouTube shortcuts for tester", unit: "cockpit-media-youtube@tester.timer",
+     description: "", command: "", user: "root", schedule: "hourly", when: "Hourly at :00", next: NOW + 600, last: NOW - 3000, result: "failed",
+     enabled: true, paused: false, owner: "Media Manager", link: "/disk-usage/youtube", source: "", createdHere: false, can: can(true, true, false, false, true)},
+    {id: "timer:fstrim.timer", kind: "timer", name: "Discard unused blocks on filesystems from /etc/fstab", unit: "fstrim.timer", description: "",
+     command: "/sbin/fstrim --listed-in /etc/fstab", user: "root", schedule: "weekly", when: "Weekly on Mon at 00:00", next: null, last: null,
+     result: null, enabled: false, paused: false, owner: null, link: null, source: "/usr/lib/systemd/system", createdHere: false, can: can(true, true, false, false, true)},
+    {id: "cron:/etc/cron.d/cloud-sync:aaaaaaaaaaaa:1", kind: "cron", name: "Nightly photos", description: "Nightly photos", command: "/usr/local/bin/cloud-sync run photos",
+     user: "root", schedule: "15 3 * * *", when: "Daily at 03:15", next: NOW + 7200, last: null, result: null, enabled: true, paused: false,
+     owner: "Cloud Sync", link: "/cloud-sync", source: "/etc/cron.d/cloud-sync", createdHere: false, can: can(true, false, false, false, true)},
+    {id: "crontab:tester:bbbbbbbbbbbb:1", kind: "cron", name: "Say hello", description: "Say hello", command: "echo hello", user: "tester",
+     schedule: "*/5 * * * *", when: "Every 5 minutes", next: null, last: NOW - 300, result: "success", enabled: false, paused: true,
+     owner: null, link: null, source: "crontab of tester", createdHere: false, can: can(true, true, true, true, true)}]};
+window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
     const runner = argv.indexOf("/usr/local/sbin/cockpit-settings-runner");
     if (runner >= 0) {
@@ -51,6 +70,15 @@ window.stubSpawn = (argv) => {
         if (command === "pages") return JSON.stringify(PAGES);
         if (command === "list-extracts") return "[]";
         if (command === "log") return "Example log line\n";
+        if (command === "tasks") return JSON.stringify(TASKS);
+        if (command === "task-preview") {
+            const request = JSON.parse(input || "{}");
+            if (request.schedule && request.schedule.kind === "custom" && !request.schedule.calendar) return {fail: "Enter a calendar expression."};
+            return JSON.stringify({calendar: "*-*-* 02:30:00", when: "Daily at 02:30", next: ["Wed 2026-12-16 02:30:00 UTC", "Thu 2026-12-17 02:30:00 UTC"]});
+        }
+        if (command === "task-output") return JSON.stringify({unit: "cockpit-task-nightly-report.service", text: "2026-12-15T02:30:00 host sh[1]: report\n"});
+        if (command === "task-save") { window.savedTask = JSON.parse(input || "{}"); return JSON.stringify({saved: "nightly-report"}); }
+        if (command && command.startsWith("task-")) return JSON.stringify({ok: true});
         return "{}";
     }
     if (argv[0] === "python3") return JSON.stringify(PLUGINS);
@@ -67,17 +95,19 @@ window.stubSpawn = (argv) => {
 };
 """ % (VERSION, VERSION, VERSION)
 PAGE_TITLES = {"overview": "Overview", "updates": "Package Updates", "release": "Release Upgrade",
-               "schedule": "Automatic Updates", "logs": "Logs", "plugins": "Plugins", "settings": "Settings"}
+               "schedule": "Automatic Updates", "logs": "Logs", "tasks": "Scheduled tasks", "plugins": "Plugins", "settings": "Settings"}
 
 
-def shots(page, name, ready="h1"):
-    """With UI_SHOTS set to a folder: screenshots at two widths, light and dark, for reviewing layout."""
+def shots(page, name, ready="h1", reload=True):
+    """With UI_SHOTS set to a folder: screenshots at two widths, light and dark, for reviewing layout.
+    reload=False keeps what is open (a dialog or panel) instead of reloading the page."""
     folder = os.environ.get("UI_SHOTS")
     if not folder:
         return
     for scheme in ("light", "dark"):
         page.emulate_media(color_scheme=scheme)
-        page.reload()
+        if reload:
+            page.reload()
         page.wait_for_selector(ready, timeout=10000)
         page.wait_for_timeout(800)
         for width in (1280, 1700):
@@ -129,7 +159,44 @@ with tempfile.TemporaryDirectory() as folder:
                 "els => els.filter(e => e.closest('table').querySelector('th') && e.closest('table').innerText.includes('Comes from'))"
                 ".map(e => Math.round(e.getBoundingClientRect().right))")
             assert len(lefts) >= 2 and len(set(lefts)) == 1, f"{label} buttons end at {lefts}"
+        # Scheduled tasks: owners, states and results show; actions line up; filters, output and the dialogs work.
+        page.goto(f"{base}?n=30#/tasks")
+        page.wait_for_selector(".task-table tr:has-text('Nightly photos') >> text=Managed by Cloud Sync", timeout=10000)
+        assert page.locator(".task-table tr:has-text('Say hello') >> text=Paused").count() == 1
+        assert page.locator(".task-table tr:has-text('Discard unused') >> text=Off").count() == 1
+        assert page.locator(".task-table tr:has-text('Discard unused') button:text-is('Turn on')").count() == 1
+        assert page.locator(".task-table tr:has-text('YouTube') >> text=Failed").count() == 1
+        for column in range(1, 6):  # three over two, or five in a row
+            rights = page.locator(f".task-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
+                "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
+            assert len(rights) == 5 and len(set(rights)) == 1, f"action column {column} ends at {rights}"
+        page.click(".seg button:has-text('Paused or off')")
+        assert page.locator(".task-table tbody tr").count() == 2
+        page.click(".seg button:has-text('Plugins')")
+        assert page.locator(".task-table tbody tr").count() == 2
+        page.click(".seg button:has-text('All')")
+        page.fill(".task-toolbar input", "hello")
+        assert page.locator(".task-table tbody tr").count() == 1
+        page.fill(".task-toolbar input", "")
+        page.click(".task-table tr:has-text('Write a nightly report') button:text-is('Output')")
+        page.wait_for_selector("pre.task-output:has-text('report')", timeout=10000)
+        shots(page, "tasks-output", ready="pre.task-output", reload=False)
+        page.click("button:text-is('New task')")
+        page.wait_for_selector(".task-preview:has-text('Daily at 02:30')", timeout=10000)
+        page.fill("input[aria-label='Name']", "nightly-backup")
+        page.fill("textarea[aria-label='Command']", "rsync -a /srv/data /mnt/backup/")
+        page.select_option("select[aria-label='How often']", "weekly")
+        assert page.locator(".days").is_visible() and not page.locator("input[aria-label='Day of the month']").is_visible()
+        shots(page, "tasks-new", ready=".task-preview", reload=False)
+        page.locator(".modal button:has-text('Create')").click()
+        page.wait_for_function("window.savedTask", timeout=10000)
+        saved = page.evaluate("window.savedTask")
+        assert saved["name"] == "nightly-backup" and saved["schedule"]["kind"] == "weekly" and saved["schedule"]["days"] == ["Mon"], saved
+        page.click(".task-table tr:has-text('Say hello') button:text-is('Edit')")
+        page.wait_for_selector("input[aria-label='Cron schedule']", timeout=10000)
+        assert page.input_value("input[aria-label='Cron schedule']") == "*/5 * * * *"
+        shots(page, "tasks-edit-cron", ready="input[aria-label='Cron schedule']", reload=False)
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print(f"All {len(PAGE_TITLES)} Settings pages drew in Chrome without errors; the Cockpit pages buttons line up.")
+print(f"All {len(PAGE_TITLES)} Settings pages drew in Chrome without errors; the Cockpit pages and Scheduled tasks buttons line up, and the task dialogs work.")

@@ -364,3 +364,39 @@ table.grid td.act .row { flex-wrap: nowrap; justify-content: flex-end; }
 .core-page { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
 .btn.slot { visibility: hidden; }
 .topbar .brand .sub { font-weight: 400; opacity: .8; font-size: 13px; }
+
+/* Scheduled tasks */
+.seg { display: inline-flex; }
+.seg .btn { border-radius: 0; margin-left: -1px; }
+.seg .btn:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.seg .btn:last-child { border-radius: 0 6px 6px 0; }
+.seg .btn.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); position: relative; }
+.task-toolbar input[type=search] { width: 220px; }
+.task-table td { vertical-align: middle; }
+.task-table { table-layout: fixed; width: 100%; }
+.task-table col.c-when { width: 13rem; }
+.task-table col.c-runs { width: 15rem; }
+.task-table col.c-act { width: 16.4rem; }
+.task-table td:first-child > div, .task-table td:nth-child(2) > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-table td:first-child > .name { white-space: normal; }
+.task-table td:nth-child(3) > div { white-space: nowrap; line-height: 1.7; overflow: hidden; text-overflow: ellipsis; }
+.task-table td:nth-child(3) .sub { display: inline-block; width: 2.4rem; }
+/* Fixed action columns, so Run now, Pause, Output, Edit and Delete line up from row to row:
+   three over two on narrower screens, one row of five on wide ones. */
+.task-actions { display: grid; grid-template-columns: 5.4rem 5.4rem 4.8rem; gap: .4rem; justify-content: end; }
+@media (min-width: 1500px) {
+    .task-table col.c-act { width: 26.4rem; }
+    .task-actions { grid-template-columns: 5.4rem 5.4rem 4.8rem 4.2rem 4.8rem; }
+}
+.task-actions > .btn { width: 100%; justify-content: center; padding-left: 0; padding-right: 0; }
+.task-table tr.paused td:not(.act) { opacity: .65; }
+.task-table td.act { white-space: nowrap; }
+.task-output { max-height: 420px; overflow: auto; white-space: pre-wrap; }
+.form .frow { display: contents; }
+.form .ctl input[type=text].mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.form .frow[hidden] { display: none; }
+.form .frow > label.lbl { color: var(--muted); text-align: right; }
+.form .days { display: flex; flex-wrap: wrap; gap: 6px 14px; flex-direction: row; }
+.task-preview { min-height: 1.4em; }
+.task-preview.bad { color: var(--bad); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
