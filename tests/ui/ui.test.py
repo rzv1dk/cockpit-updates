@@ -180,9 +180,9 @@ with tempfile.TemporaryDirectory() as folder:
         # Scheduled tasks: owners, states and results show; actions line up; filters, output and the dialogs work.
         page.goto(f"{base}?n=30#/tasks")
         page.wait_for_selector(".task-table tr:has-text('Nightly photos') >> text=Managed by Cloud Sync", timeout=10000)
-        assert page.locator(".task-table tr:has-text('Say hello') >> text=Paused").count() == 1
-        assert page.locator(".task-table tr:has-text('Discard unused') >> text=Off").count() == 1
-        assert page.locator(".task-table tr:has-text('Discard unused') button:text-is('Turn on')").count() == 1
+        assert page.locator(".task-table tr:has-text('Say hello') >> text=Disabled").count() == 1
+        assert page.locator(".task-table tr:has-text('Discard unused') >> text=Disabled").count() == 1
+        assert page.locator(".task-table tr:has-text('Discard unused') button:text-is('Enable')").count() == 1
         assert page.locator(".task-table tr:has-text('YouTube') >> text=Failed").count() == 1
         assert page.locator(".task-table tr:has-text('Container auto-update') button:text-is('Stop')").count() == 1, "a running task offers Stop"
         assert page.locator(".task-table tr:has-text('cron.daily') >> text=Runs 3 scripts: apt-compat, dpkg, logrotate").count() == 1
@@ -192,7 +192,7 @@ with tempfile.TemporaryDirectory() as folder:
             rights = page.locator(f".task-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
                 "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
             assert len(rights) == 7 and len(set(rights)) == 1, f"action column {column} ends at {rights}"
-        page.click(".seg button:has-text('Paused or off')")
+        page.click(".seg button:has-text('Disabled')")
         assert page.locator(".task-table tbody tr").count() == 2
         page.click(".seg button:has-text('Accounts')")
         assert page.locator(".task-table tbody tr").count() == 2

@@ -29,7 +29,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.2.12"
+VERSION = "0.2.13"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -1950,8 +1950,8 @@ def task_output(identifier, invocation=None):
 def set_task_paused(identifier, paused):
     task = find_task(identifier)
     if not task["can"]["pause"]:
-        raise RuntimeError("This task can't be paused from here.")
-    verb = "paused" if paused else "resumed"
+        raise RuntimeError("This task can't be enabled or disabled from here.")
+    verb = "disabled" if paused else "enabled"
     if task["kind"] == "usertimer":
         done = tool(["systemctl", *user_scope(task["user"]), "disable" if paused else "enable", "--now", task["unit"]])
         if done.returncode:

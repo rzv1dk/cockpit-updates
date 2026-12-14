@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.2.12";
+const VERSION = "0.2.13";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -448,7 +448,7 @@ function settingsPage(d) {
                 ", with the other plugins."))];
 }
 /* ---------- Scheduled tasks ---------- */
-const TASK_FILTERS = { all: "All", here: "Created here", plugins: "Plugins", accounts: "Accounts", system: "System", failed: "Failed", paused: "Paused or off" };
+const TASK_FILTERS = { all: "All", here: "Created here", plugins: "Plugins", accounts: "Accounts", system: "System", failed: "Failed", paused: "Disabled" };
 const accountTask = t => t.kind === "usertimer" || String(t.source || "").startsWith("crontab of ");
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 async function loadTasks() {
@@ -489,7 +489,7 @@ function taskMatches(t, f = state.taskFilter, query = state.taskSearch) {
     if (f === "system" && (t.owner || t.createdHere || accountTask(t))) return false;
     if (f === "accounts" && !accountTask(t)) return false;
     if (f === "failed" && !["failed", "timeout"].includes(t.result)) return false;
-    if (f === "paused" && t.enabled) return false;  // paused or off
+    if (f === "paused" && t.enabled) return false;  // disabled here or shipped disabled
     const q = query.trim().toLowerCase();
     return !q || [t.name, t.command, t.user, t.when, t.source, t.owner].some(v => String(v || "").toLowerCase().includes(q));
 }
@@ -504,7 +504,7 @@ async function taskDo(t, action, run = null) {
             requestAnimationFrame(() => document.querySelector(".task-history")?.scrollIntoView({ behavior: "smooth", block: "start" }));
             return;
         }
-        toast({ run: `Started ${t.name}. See History for its output.`, pause: `Paused ${t.name}.`, resume: `Resumed ${t.name}.`,
+        toast({ run: `Started ${t.name}. See History for its output.`, pause: `Disabled ${t.name}.`, resume: `Enabled ${t.name}.`,
                 delete: `Deleted ${t.name}.`, stop: `Stopped ${t.name}.` }[action]);
         await loadTasks();
     } catch (e) { toast(e.message, true) }
@@ -525,12 +525,12 @@ function taskRow(t) {
             h("div", { class: "sub" }, t.owner ? (t.link ? h("a", { href: t.link, onclick: e => { e.preventDefault(); t.link.startsWith("#")
                 ? cockpit.location.go([t.link.slice(2)]) : cockpit.jump(t.link) } }, `Managed by ${t.owner}`) : `Managed by ${t.owner}`) : t.source)),
         h("td", {}, t.when, h("div", { class: "sub" }, kindText || h("span", {}, "cron ", h("span", { class: "mono" }, t.schedule)), ` · as ${t.user}`)),
-        h("td", {}, h("div", {}, h("span", { class: "sub" }, "Next "), t.enabled ? whenText(t.next) : t.paused ? badge("Paused", "warn") : badge("Off")),
+        h("td", {}, h("div", {}, h("span", { class: "sub" }, "Next "), t.enabled ? whenText(t.next) : badge("Disabled", t.paused ? "warn" : "")),
             h("div", {}, h("span", { class: "sub" }, "Last "), whenText(t.last))),
         h("td", {}, result || h("span", { class: "sub" }, "—")),
         h("td", { class: "act" }, h("div", { class: "row-actions task-actions" },
             running && t.can.stop ? act("stop", "Stop", { kind: "danger" }) : t.can.run ? act("run", "Run now", { disabled: busy || running }) : slot("Run now"),
-            t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Pause" : t.paused ? "Resume" : "Turn on") : slot("Turn on"),
+            t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Disable" : "Enable") : slot("Disable"),
             t.can.output ? act("output", "History") : slot("History"),
             t.can.edit ? button("Edit", () => taskEditor(t), { disabled: busy }) : slot("Edit"),
             t.can.delete ? act("delete", "Delete", { kind: "danger" }) : slot("Delete"))));
@@ -565,7 +565,7 @@ function tasksPage() {
                 : h("p", { class: "empty" }, "No scheduled tasks match.")),
         out ? taskHistory(out) : null,
         alertsPanel(),
-        h("p", { class: "help" }, "Tasks from packages, plugins and accounts' own systemd can be run, stopped, paused and resumed here; plugins' tasks are changed on their own pages. New tasks are systemd timers: their command is kept in /etc/cockpit-settings/tasks and their output in the system journal. Paused cron jobs in an account's crontab are kept as comments starting with #cockpit-paused#."),
+        h("p", { class: "help" }, "Tasks from packages, plugins and accounts' own systemd can be run, stopped, enabled and disabled here; plugins' tasks are changed on their own pages. New tasks are systemd timers: their command is kept in /etc/cockpit-settings/tasks and their output in the system journal. Disabled cron jobs in an account's crontab are kept as comments starting with #cockpit-paused#."),
     ];
 }
 
