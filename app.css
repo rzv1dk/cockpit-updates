@@ -375,7 +375,8 @@ table.grid td.act .row { flex-wrap: nowrap; justify-content: flex-end; }
 .task-table td { vertical-align: middle; }
 .task-table { table-layout: fixed; width: 100%; }
 .task-table col.c-when { width: 13rem; }
-.task-table col.c-runs { width: 15rem; }
+.task-table col.c-runs { width: 12.5rem; }
+.task-table col.c-status { width: 7.5rem; }
 .task-table col.c-act { width: 16.4rem; }
 .task-table td:first-child > div, .task-table td:nth-child(2) > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-table td:first-child > .name { white-space: normal; }
@@ -400,3 +401,12 @@ table.grid td.act .row { flex-wrap: nowrap; justify-content: flex-end; }
 .task-preview { min-height: 1.4em; }
 .task-preview.bad { color: var(--bad); }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.zone-note { margin: -6px 0 12px; }
+.run-table tr.chosen td { background: var(--accent-soft); }
+.run-table td.act { text-align: right; }
+.more-options { margin-top: 4px; }
+.more-options > summary { cursor: pointer; color: var(--accent); margin-left: 186px; width: max-content; }
+.more-options > .form { margin-top: 12px; }
+ul.failed-tasks { margin: 0 0 8px; padding-left: 18px; }
+.task-toolbar { flex-wrap: wrap; }
+.task-toolbar .seg { flex: 1 0 100%; }

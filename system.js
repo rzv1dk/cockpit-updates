@@ -17,10 +17,13 @@ const SYS = (() => {
         });
     }
     const tasks = async () => JSON.parse(await run([RUNNER, "tasks"]));
-    async function taskAction(action, id) {
-        if (!["run", "output", "pause", "resume", "delete"].includes(action) || typeof id !== "string") throw new Error("Invalid task action.");
-        return JSON.parse(await run([RUNNER, `task-${action}`, id]));
+    async function taskAction(action, id, run_ = null) {
+        if (!["run", "output", "pause", "resume", "delete", "stop"].includes(action) || typeof id !== "string") throw new Error("Invalid task action.");
+        if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
+        return JSON.parse(await run([RUNNER, `task-${action}`, id, ...(run_ ? [run_] : [])]));
     }
+    const alertsSave = async request => JSON.parse(await runWith([RUNNER, "task-alerts-save"], request));
+    const alertsTest = async () => JSON.parse(await run([RUNNER, "task-alerts-test"]));
     const taskSave = async request => JSON.parse(await runWith([RUNNER, "task-save"], request));
     const taskPreview = async request => JSON.parse(await runWith([RUNNER, "task-preview"], request));
     const status = async () => JSON.parse(await run([RUNNER, "status"]));
@@ -179,5 +182,5 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
     }
     return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview };
+        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview, alertsSave, alertsTest };
 })();

@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.2.11";
+const VERSION = "0.2.12";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -329,7 +329,20 @@ function overview(d) {
                 ` · starts at boot: ${d.cronEnabled === "enabled" ? "yes" : "no"}`),
             h("p", {}, "Settings plugin schedule: ", badge(d.schedule.enabled ? `Daily ${d.schedule.time}` : "Disabled", d.schedule.enabled ? "ok" : "")),
             h("p", { class: "help" }, "Routine updates use apt-get upgrade without package removals. Release upgrades are separate and are never scheduled.")),
-        extractPanel(d), packageSummary(), releaseSummary()];
+        tasksSummary(), extractPanel(d), packageSummary(), releaseSummary()];
+}
+function tasksSummary() {
+    const list = state.tasks?.tasks;
+    if (!list) return null;
+    const failed = list.filter(t => ["failed", "timeout"].includes(t.result));
+    const running = list.filter(t => t.result === "running");
+    const open = filter => { state.taskFilter = filter; cockpit.location.go(["tasks"]) };
+    return panel("Scheduled tasks",
+        h("p", {}, failed.length ? badge(`${failed.length} failed`, "bad") : badge("No failures", "ok"),
+            ` · ${list.length} tasks`, running.length ? ` · ${running.length} running` : "",
+            state.tasks.alerts?.enabled ? " · failure alerts on" : ""),
+        failed.length ? h("ul", { class: "failed-tasks" }, failed.slice(0, 5).map(t => h("li", {}, t.name, h("span", { class: "sub" }, " · last run "), whenText(t.last)))) : null,
+        h("p", {}, button(failed.length ? "See failed tasks" : "Open Scheduled tasks", () => open(failed.length ? "failed" : "all"))));
 }
 function updates(d) {
     const osSupported = ["debian", "ubuntu"].includes(d.os.id);
@@ -379,7 +392,7 @@ function logsPage(d) {
             d.history.length ? h("table", { class: "grid" }, h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Action"), h("th", {}, "Result"), h("th", {}))),
                 h("tbody", {}, d.history.map(r => h("tr", {},
                     h("td", {}, r.started ? new Date(r.started).toLocaleString() : r.id),
-                    h("td", {}, r.action), h("td", {}, badge(r.status, r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "info"),
+                    h("td", {}, r.action, r.user ? h("div", { class: "sub" }, `by ${r.user}`) : null), h("td", {}, badge(r.status, r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "info"),
                         r.error ? h("div", { class: "sub" }, r.error) : null),
                     h("td", {}, r.status === "skipped" ? null : button("View", () => showLog(r))))))) : h("div", { class: "empty" }, "No operation logs yet."))];
 }
@@ -435,7 +448,8 @@ function settingsPage(d) {
                 ", with the other plugins."))];
 }
 /* ---------- Scheduled tasks ---------- */
-const TASK_FILTERS = { all: "All", here: "Created here", plugins: "Plugins", system: "System", paused: "Paused or off" };
+const TASK_FILTERS = { all: "All", here: "Created here", plugins: "Plugins", accounts: "Accounts", system: "System", failed: "Failed", paused: "Paused or off" };
+const accountTask = t => t.kind === "usertimer" || String(t.source || "").startsWith("crontab of ");
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 async function loadTasks() {
     if (state.tasksBusy) return;
@@ -444,31 +458,54 @@ async function loadTasks() {
     catch (e) { state.tasksError = e.message }
     finally { state.tasksBusy = false; render() }
 }
+/* Times are shown in the server's time zone, the one its schedules use. */
+function serverZone() {
+    const zone = state.tasks?.timezone;
+    try { if (zone) { new Intl.DateTimeFormat([], { timeZone: zone }); return zone } } catch (_) { /* unknown to this browser */ }
+    return undefined;
+}
+function zoneDay(date, timeZone) {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+        .formatToParts(date).map(x => [x.type, x.value]));
+    return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day));
+}
 const whenText = seconds => {
     if (!seconds) return "—";
-    const date = new Date(seconds * 1000), today = new Date();
-    const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    const days = Math.round((new Date(date).setHours(0, 0, 0, 0) - new Date(today).setHours(0, 0, 0, 0)) / 864e5);
+    const timeZone = serverZone(), date = new Date(seconds * 1000), today = new Date();
+    const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone });
+    const days = Math.round((zoneDay(date, timeZone) - zoneDay(today, timeZone)) / 864e5);
+    const sameYear = zoneDay(date, timeZone) && new Date(zoneDay(date, timeZone)).getUTCFullYear() === new Date(zoneDay(today, timeZone)).getUTCFullYear();
     const day = days === 0 ? "Today" : days === 1 ? "Tomorrow" : days === -1 ? "Yesterday"
-        : date.toLocaleDateString([], { day: "numeric", month: "short", ...(date.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
-    return h("span", { title: date.toLocaleString() }, `${day} ${time}`);
+        : date.toLocaleDateString([], { day: "numeric", month: "short", timeZone, ...(sameYear ? {} : { year: "numeric" }) });
+    return h("span", { title: date.toLocaleString([], { timeZone, dateStyle: "full", timeStyle: "long" }) }, `${day} ${time}`);
 };
+const duration = s => s < 1 ? "under 1 s" : s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`;
+const RESULTS = { success: ["Succeeded", "ok"], failed: ["Failed", "bad"], timeout: ["Timed out", "bad"], running: ["Running", "info"],
+                  stopped: ["Stopped", "warn"], unknown: ["Unknown", ""] };
+const resultBadge = r => RESULTS[r] ? badge(...RESULTS[r]) : null;
 function taskMatches(t, f = state.taskFilter, query = state.taskSearch) {
     if (f === "here" && !t.createdHere) return false;
     if (f === "plugins" && !(t.owner && !t.createdHere)) return false;
-    if (f === "system" && (t.owner || t.createdHere)) return false;
+    if (f === "system" && (t.owner || t.createdHere || accountTask(t))) return false;
+    if (f === "accounts" && !accountTask(t)) return false;
+    if (f === "failed" && !["failed", "timeout"].includes(t.result)) return false;
     if (f === "paused" && t.enabled) return false;  // paused or off
     const q = query.trim().toLowerCase();
     return !q || [t.name, t.command, t.user, t.when, t.source, t.owner].some(v => String(v || "").toLowerCase().includes(q));
 }
-async function taskDo(t, action) {
+async function taskDo(t, action, run = null) {
     if (action === "delete" && !window.confirm(`Delete "${t.name}"? ${t.kind === "cron" ? "The line is removed from the account's crontab." : "Its timer, service and script are removed."}`)) return;
+    if (action === "stop" && !window.confirm(`Stop "${t.name}" now? The run is ended and counted as stopped.`)) return;
     state.taskWorking = `${t.id}:${action}`; render();
     try {
-        const result = await SYS.taskAction(action, t.id);
-        if (action === "output") { state.taskOutput = { task: t, ...result }; return }
-        toast({ run: `Started ${t.name}. Its output is under Output.`, pause: `Paused ${t.name}.`, resume: `Resumed ${t.name}.`,
-                delete: `Deleted ${t.name}.` }[action]);
+        const result = await SYS.taskAction(action, t.id, run);
+        if (action === "output") {
+            state.taskOutput = { task: t, ...result };
+            requestAnimationFrame(() => document.querySelector(".task-history")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+            return;
+        }
+        toast({ run: `Started ${t.name}. See History for its output.`, pause: `Paused ${t.name}.`, resume: `Resumed ${t.name}.`,
+                delete: `Deleted ${t.name}.`, stop: `Stopped ${t.name}.` }[action]);
         await loadTasks();
     } catch (e) { toast(e.message, true) }
     finally { state.taskWorking = ""; render() }
@@ -477,19 +514,24 @@ function taskRow(t) {
     const busy = Boolean(state.taskWorking);
     const working = action => state.taskWorking === `${t.id}:${action}`;
     const act = (action, label, opts = {}) => button(working(action) ? "Working…" : label, () => void taskDo(t, action), { disabled: busy, ...opts });
-    const result = { success: badge("OK", "ok"), failed: badge("Failed", "bad"), running: badge("Running", "info") }[t.result] || null;
+    const result = resultBadge(t.result);
+    const running = t.result === "running";
+    const kindText = { timer: "systemd timer", usertimer: "own systemd timer" }[t.kind];
     return h("tr", { class: t.enabled ? "" : "paused" },
         h("td", {}, h("div", { class: "name" }, t.name),
             h("div", { class: "sub mono", title: t.command }, t.command ? t.command.split("\n")[0].slice(0, 120) : ""),
+            t.scripts?.length ? h("div", { class: "sub", title: t.scripts.join("\n") },
+                `${t.anacron ? "Run by anacron: " : "Runs "}${t.scripts.length} script${t.scripts.length === 1 ? "" : "s"}: ${t.scripts.join(", ")}`) : null,
             h("div", { class: "sub" }, t.owner ? (t.link ? h("a", { href: t.link, onclick: e => { e.preventDefault(); t.link.startsWith("#")
                 ? cockpit.location.go([t.link.slice(2)]) : cockpit.jump(t.link) } }, `Managed by ${t.owner}`) : `Managed by ${t.owner}`) : t.source)),
-        h("td", {}, t.when, h("div", { class: "sub" }, t.kind === "timer" ? "systemd timer" : h("span", {}, "cron ", h("span", { class: "mono" }, t.schedule)), ` · as ${t.user}`)),
+        h("td", {}, t.when, h("div", { class: "sub" }, kindText || h("span", {}, "cron ", h("span", { class: "mono" }, t.schedule)), ` · as ${t.user}`)),
         h("td", {}, h("div", {}, h("span", { class: "sub" }, "Next "), t.enabled ? whenText(t.next) : t.paused ? badge("Paused", "warn") : badge("Off")),
-            h("div", {}, h("span", { class: "sub" }, "Last "), whenText(t.last), result ? [" ", result] : null)),
+            h("div", {}, h("span", { class: "sub" }, "Last "), whenText(t.last))),
+        h("td", {}, result || h("span", { class: "sub" }, "—")),
         h("td", { class: "act" }, h("div", { class: "row-actions task-actions" },
-            t.can.run ? act("run", "Run now") : slot("Run now"),
+            running && t.can.stop ? act("stop", "Stop", { kind: "danger" }) : t.can.run ? act("run", "Run now", { disabled: busy || running }) : slot("Run now"),
             t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Pause" : t.paused ? "Resume" : "Turn on") : slot("Turn on"),
-            t.can.output ? act("output", "Output") : slot("Output"),
+            t.can.output ? act("output", "History") : slot("History"),
             t.can.edit ? button("Edit", () => taskEditor(t), { disabled: busy }) : slot("Edit"),
             t.can.delete ? act("delete", "Delete", { kind: "danger" }) : slot("Delete"))));
 }
@@ -501,6 +543,7 @@ function tasksPage() {
     const out = state.taskOutput;
     return [
         title("Scheduled tasks", "Every systemd timer and cron job on this server, the plugins' schedules among them. Run, pause, see output, and create your own."),
+        data?.timezone ? h("p", { class: "help zone-note" }, `Schedules and times are in the server's time zone, ${data.timezone}.`) : null,
         state.tasksError ? banner("bad", state.tasksError) : null,
         data && !data.systemd ? banner("warn", "systemd isn't running here, so only cron jobs are listed and new tasks can't be created.") : null,
         panel("Tasks",
@@ -516,18 +559,74 @@ function tasksPage() {
                 button("New task", () => taskEditor(null), { kind: "primary", disabled: !data?.systemd })),
             !data ? h("p", {}, state.tasksBusy ? "Loading scheduled tasks…" : "")
                 : list.length ? h("table", { class: "grid task-table" },
-                    h("colgroup", {}, h("col"), h("col", { class: "c-when" }), h("col", { class: "c-runs" }), h("col", { class: "c-act" })),
-                    h("thead", {}, h("tr", {}, h("th", {}, "Task"), h("th", {}, "Schedule"), h("th", {}, "Runs"), h("th", {}, ""))),
+                    h("colgroup", {}, h("col"), h("col", { class: "c-when" }), h("col", { class: "c-runs" }), h("col", { class: "c-status" }), h("col", { class: "c-act" })),
+                    h("thead", {}, h("tr", {}, h("th", {}, "Task"), h("th", {}, "Schedule"), h("th", {}, "Runs"), h("th", {}, "Last status"), h("th", {}, ""))),
                     h("tbody", {}, list.map(taskRow)))
                 : h("p", { class: "empty" }, "No scheduled tasks match.")),
-        out ? panel(`Output: ${out.task.name}`,
-            h("p", { class: "help" }, out.unit ? `From the system journal for ${out.unit}, newest last (up to 300 lines).` : ""),
-            h("pre", { class: "install-log task-output" }, out.text),
-            h("div", { class: "toolbar" }, button("Refresh", () => void taskDo(out.task, "output")),
-                button("Close", () => { state.taskOutput = null; render() }))) : null,
-        h("p", { class: "help" }, "Tasks from packages and plugins can be run, paused and resumed here; plugins' tasks are changed on their own pages. New tasks are systemd timers: their command is kept in /etc/cockpit-settings/tasks and their output in the system journal. Paused cron jobs in an account's crontab are kept as comments starting with #cockpit-paused#."),
+        out ? taskHistory(out) : null,
+        alertsPanel(),
+        h("p", { class: "help" }, "Tasks from packages, plugins and accounts' own systemd can be run, stopped, paused and resumed here; plugins' tasks are changed on their own pages. New tasks are systemd timers: their command is kept in /etc/cockpit-settings/tasks and their output in the system journal. Paused cron jobs in an account's crontab are kept as comments starting with #cockpit-paused#."),
     ];
 }
+
+/* A task's last runs, and the output of one of them. */
+function taskHistory(out) {
+    const t = out.task;
+    const pick = run => void taskDo(t, "output", run.id);
+    return h("div", { class: "task-history" }, panel(`History: ${t.name}`,
+        out.runs?.length ? h("table", { class: "grid run-table" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Took"), h("th", {}, "Result"), h("th", {}, "Exit code"), h("th", {}, ""))),
+            h("tbody", {}, out.runs.map(r => h("tr", { class: r.id === out.run ? "chosen" : "" },
+                h("td", {}, whenText(r.start)), h("td", {}, r.result === "running" ? "—" : duration(r.end - r.start)),
+                h("td", {}, resultBadge(r.result)), h("td", { class: "mono" }, r.exit ?? "—"),
+                h("td", { class: "act" }, r.id === out.run ? h("span", { class: "sub" }, "Shown below") : button("Show output", () => pick(r))))))) : null,
+        h("p", { class: "help" }, out.unit ? `Output from the system journal for ${out.unit}${out.runs?.length ? " (this run)" : ""}, newest last, up to 300 lines. The last ${out.runs?.length || 0} runs are listed.` : ""),
+        h("pre", { class: "install-log task-output" }, out.text),
+        h("div", { class: "toolbar" }, button("Refresh", () => void taskDo(t, "output")),
+            button("Close", () => { state.taskOutput = null; render() }))));
+}
+
+/* Optional alerts: a message to a push service (such as ntfy) when a task fails. */
+function alertsPanel() {
+    const a = state.tasks?.alerts;
+    if (!a || !state.tasks.systemd) return null;
+    const enabled = h("input", { type: "checkbox", checked: a.enabled });
+    const url = h("input", { type: "text", value: a.url, placeholder: "https://ntfy.sh/your-private-topic", "aria-label": "Send alerts to" });
+    const token = h("input", { type: "password", placeholder: a.hasToken ? "Saved (leave blank to keep)" : "Optional", "aria-label": "Access token", autocomplete: "off" });
+    const save = async (test) => {
+        state.alertsBusy = true; render();
+        try {
+            await SYS.alertsSave({ enabled: enabled.checked, url: url.value.trim(), ...(token.value ? { token: token.value } : {}) });
+            if (test) { await SYS.alertsTest(); toast("Test alert sent. Check your phone or alert service.") }
+            else toast(enabled.checked ? "Failure alerts are on." : "Failure alerts are off.");
+            await loadTasks();
+        } catch (e) { toast(e.message, true) }
+        finally { state.alertsBusy = false; render() }
+    };
+    return panel("Failure alerts",
+        h("p", { class: "help" }, "Every 10 minutes, Settings checks for tasks whose last run failed or timed out since the last check, and sends one message for each to the address below, for example an ntfy topic (the ntfy app shows it on your phone). Choose a hard-to-guess topic name: anyone who knows it can read the messages."),
+        h("div", { class: "form" },
+            h("div", { class: "frow" }, h("label", { class: "lbl" }, ""), h("div", { class: "ctl" }, h("label", { class: "check" }, enabled, " Send an alert when a task fails"))),
+            h("div", { class: "frow" }, h("label", { class: "lbl" }, "Send alerts to"), h("div", { class: "ctl" }, url)),
+            h("div", { class: "frow" }, h("label", { class: "lbl" }, "Access token"), h("div", { class: "ctl" }, token,
+                h("span", { class: "help" }, "Only if the service needs one; sent as a Bearer token.")))),
+        h("div", { class: "toolbar" }, button(state.alertsBusy ? "Saving…" : "Save", () => void save(false), { kind: "primary", disabled: state.alertsBusy }),
+            button("Save and send a test", () => void save(true), { disabled: state.alertsBusy })));
+}
+
+const TASK_TEMPLATES = {
+    backup: { label: "Back up a folder", name: "backup-folder", description: "Copy a folder to a backup location",
+        command: "# Copies new and changed files; --delete removes files deleted from the source.\nrsync -a --delete /srv/data/ /mnt/backup/data/",
+        schedule: { kind: "daily", time: "02:00" }, timeLimit: 360 },
+    cleanup: { label: "Delete old files", name: "delete-old-files", description: "Delete files older than 30 days",
+        command: "# Change the folder and the number of days first.\nfind /srv/downloads -type f -mtime +30 -delete",
+        schedule: { kind: "weekly", time: "03:00", days: ["Sun"] }, timeLimit: 60 },
+    docker: { label: "Update Docker Compose containers", name: "update-containers", description: "Pull new images and restart containers",
+        command: "docker compose pull\ndocker compose up -d\ndocker image prune -f", workdir: "/srv/compose",
+        schedule: { kind: "weekly", time: "04:00", days: ["Mon"] }, timeLimit: 60 },
+    restart: { label: "Restart a service", name: "restart-service", description: "Restart a service",
+        command: "systemctl restart SERVICE-NAME", schedule: { kind: "daily", time: "05:00" }, timeLimit: 15 },
+};
 
 /* The New task / Edit dialog. */
 function taskEditor(t) {
@@ -552,6 +651,14 @@ function taskEditor(t) {
     const cronExpr = input({ class: "mono", value: t?.schedule || "", placeholder: "30 2 * * *", "aria-label": "Cron schedule" });
     const catchUp = h("input", { type: "checkbox", checked: t ? t.persistent : true });
     const enabled = h("input", { type: "checkbox", checked: t ? t.enabled : true });
+    const opts = t?.options || {};
+    const choose = (values, current, label) => h("select", { "aria-label": label }, values.map(([v, l]) => h("option", { value: v, selected: v === current }, l)));
+    const timeLimit = choose([[0, "No limit"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [120, "2 hours"], [360, "6 hours"], [720, "12 hours"], [1440, "24 hours"]], opts.timeLimit || 0, "Stop after");
+    const randomDelay = choose([[0, "None"], [1, "Up to 1 minute"], [5, "Up to 5 minutes"], [15, "Up to 15 minutes"], [30, "Up to 30 minutes"], [60, "Up to 1 hour"]], opts.randomDelay || 0, "Random delay");
+    const workdir = input({ value: opts.workdir || "", placeholder: "The account's home folder", "aria-label": "Working folder" });
+    const env = h("textarea", { rows: 3, class: "mono", placeholder: "NAME=value, one per line", "aria-label": "Environment variables" }, (opts.env || []).join("\n"));
+    const template = h("select", { "aria-label": "Start from" }, [["", "Blank task"], ...Object.entries(TASK_TEMPLATES).map(([k, v]) => [k, v.label])]
+        .map(([v, l]) => h("option", { value: v }, l)));
     const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
     const rows = {
         every: row("Every", every), minute: row("At minute", minute), at: row("At", at),
@@ -608,6 +715,16 @@ function taskEditor(t) {
     } else if (!t) kind.value = "daily";
     for (const control of [kind, every, minute, at, day, custom, cronExpr]) control.addEventListener("input", () => kind === control ? show() : void refreshPreview());
     kind.addEventListener("change", show);
+    template.addEventListener("change", () => {
+        const x = TASK_TEMPLATES[template.value];
+        if (!x) return;
+        name.value = x.name; description.value = x.description; command.value = x.command;
+        kind.value = x.schedule.kind; at.value = x.schedule.time || at.value;
+        days.querySelectorAll("input").forEach(i => { i.checked = (x.schedule.days || ["Mon"]).includes(i.value) });
+        timeLimit.value = String(x.timeLimit || 0); workdir.value = x.workdir || "";
+        if (x.workdir) form.querySelector(".more-options").open = true;
+        show();
+    });
     days.addEventListener("change", () => void refreshPreview());
     const form = cron
         ? h("div", { class: "form" },
@@ -616,6 +733,7 @@ function taskEditor(t) {
             row("Command", command),
             row("", preview))
         : h("div", { class: "form" },
+            t ? null : row("Start from", template, h("span", { class: "help" }, "Fills in the form with an example to adapt.")),
             row("Name", name, h("span", { class: "help" }, t ? "A task's name can't be changed." : "Lowercase letters, numbers and dashes.")),
             row("Description", description),
             row("Run as", user),
@@ -623,12 +741,21 @@ function taskEditor(t) {
             row("How often", kind), rows.every, rows.minute, rows.at, rows.days, rows.day, rows.custom,
             row("", preview),
             row("", h("label", { class: "check" }, catchUp, " Catch up a run missed while the server was off")),
-            row("", h("label", { class: "check" }, enabled, " Enabled")));
+            row("", h("label", { class: "check" }, enabled, " Enabled")),
+            h("details", { class: "full more-options", ...((opts.timeLimit || opts.randomDelay || opts.workdir || opts.env?.length) ? { open: true } : {}) },
+                h("summary", {}, "More options"),
+                h("div", { class: "form" },
+                    row("Stop after", timeLimit, h("span", { class: "help" }, "Ends a run that takes longer, so a stuck task can't run forever.")),
+                    row("Random delay", randomDelay, h("span", { class: "help" }, "Starts each run a random time later, so tasks don't all start at once.")),
+                    row("Working folder", workdir, h("span", { class: "help" }, "Where the commands run. Must already exist.")),
+                    row("Environment", env, h("span", { class: "help" }, "Variables the commands can use, as NAME=value.")))));
     if (!cron) show(); else void refreshPreview();
     modal(t ? `Edit ${t.name}` : "New task", form, t ? "Save" : "Create", async () => {
         const request = cron ? { id: t.id, cron: cronExpr.value, command: command.value }
             : { id: t?.id, name: name.value.trim(), description: description.value.trim(), user: user.value,
-                command: command.value, schedule: schedule(), catchUp: catchUp.checked, enabled: enabled.checked };
+                command: command.value, schedule: schedule(), catchUp: catchUp.checked, enabled: enabled.checked,
+                timeLimit: Number(timeLimit.value), randomDelay: Number(randomDelay.value), workdir: workdir.value.trim(),
+                env: env.value.split("\n").map(l => l.trim()).filter(Boolean) };
         const saved = await SYS.taskSave(request);
         toast(t ? `Saved ${t.name}.` : `Created ${saved.saved}.`);
         await loadTasks();
@@ -984,7 +1111,7 @@ function route() {
     // Check GitHub for newer versions whenever the Plugins page is opened.
     if (state.page === "plugins" && !state.pluginsBusy) void checkPluginReleases();
     if (state.page === "plugins" && state.admin === true) void loadCockpitPages();
-    if (state.page === "tasks" && state.admin === true) void loadTasks();
+    if ((state.page === "tasks" || state.page === "overview") && state.admin === true) void loadTasks();
 }
 function watchSuperuser() {
     try {
@@ -995,7 +1122,7 @@ function watchSuperuser() {
             if (before !== state.admin) {
                 refresh();
                 if (state.page === "plugins") state.admin === true ? void loadCockpitPages() : (state.cockpitPages = null);
-                if (state.page === "tasks") state.admin === true ? void loadTasks() : (state.tasks = null);
+                if (state.page === "tasks" || state.page === "overview") state.admin === true ? void loadTasks() : (state.tasks = null);
             }
         };
         proxy.wait(update); proxy.addEventListener("changed", update);

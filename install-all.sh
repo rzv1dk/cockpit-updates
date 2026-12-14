@@ -412,13 +412,21 @@ remove_plugin() { # plugin
         settings)
             delete_from_account cockpit-settings || return 1
             delete_from_account cockpit-system || return 1
+            # The failure alerts check runs Settings' helper, so it goes too. Tasks made in Scheduled tasks
+            # are plain systemd timers that don't need Settings, so they stay.
+            if [ -e "$ROOT/etc/systemd/system/cockpit-settings-task-watch.timer" ]; then
+                if [ -z "$ROOT" ]; then systemctl disable --now cockpit-settings-task-watch.timer >/dev/null 2>&1 || true; fi
+                rm -f -- "$ROOT/etc/systemd/system/cockpit-settings-task-watch.timer" "$ROOT/etc/systemd/system/cockpit-settings-task-watch.service"
+                if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+                say "  turned off failure alerts for scheduled tasks"
+            fi
             for path in "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/etc/cron.d/cockpit-settings" \
                 "$ROOT/usr/local/sbin/cockpit-system-runner" "$ROOT/etc/cron.d/cockpit-system"; do
                 if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
             done
             forget_override cockpit-settings
             forget_override cockpit-system
-            say "  Settings' logs and settings are kept. To install it again, run this installer from the command line." ;;
+            say "  Settings' logs and settings are kept, and tasks made in Scheduled tasks keep running. To install it again, run this installer from the command line." ;;
     esac
 }
 

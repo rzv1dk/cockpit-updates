@@ -325,3 +325,39 @@ props = "Id=x.timer\nTimersMonotonic={ OnUnitActiveUSec=1d ; next_elapse=0 }\nTi
 m.tool = lambda argv, text=None, timeout=60: SimpleNamespace(returncode=0, stdout=props, stderr="")
 assert m.calendar_text(m.unit_properties(["x.timer"], ["Id", "TimersMonotonic"])["x.timer"]["TimersMonotonic"])[1] == [("OnUnitActiveUSec", "1d"), ("OnBootUSec", "15min")]
 print("Scheduled tasks tests passed.")
+
+# Run history from journal entries; options read back from a task's units; alert settings checked.
+E = lambda at, inv, **f: (at, inv, {"MESSAGE": "", **f})
+entries = [E(100, "a" * 32, MESSAGE="Starting x...", JOB_TYPE="start"), E(101, "a" * 32, MESSAGE="hello"),
+           E(102, "a" * 32, MESSAGE="Finished x.", JOB_TYPE="start", JOB_RESULT="done"),
+           E(200, "b" * 32, MESSAGE="Starting x...", JOB_TYPE="start"),
+           E(205, "b" * 32, MESSAGE="x: Main process exited, code=exited, status=3/NOTIMPLEMENTED", EXIT_CODE="exited", EXIT_STATUS="3"),
+           E(205, "b" * 32, MESSAGE="x: Failed with result 'exit-code'."),
+           E(300, "c" * 32, MESSAGE="Starting x..."), E(310, "c" * 32, MESSAGE="x: Main process exited, code=killed, status=15/TERM",
+                                                         EXIT_CODE="killed", EXIT_STATUS="15"),
+           E(310, "c" * 32, MESSAGE="Stopped x."),
+           E(400, "d" * 32, MESSAGE="x: Failed with result 'timeout'."),
+           E(500, "e" * 32, MESSAGE="Starting x...")]
+runs = m.run_history(entries)
+assert [(r["result"], r["exit"]) for r in runs] == [("running", None), ("timeout", None), ("stopped", None), ("failed", "3"), ("success", None)], runs
+assert runs[-1]["lines"] == 1 and runs[3]["end"] - runs[3]["start"] == 5
+with tempfile.TemporaryDirectory() as units:
+    m.TASK_UNITS = Path(units)
+    (m.TASK_UNITS / "cockpit-task-x.service").write_text('[Service]\nWorkingDirectory=/srv/x\nEnvironment="A=1 \\"q\\" 50%%"\nRuntimeMaxSec=60min\n')
+    (m.TASK_UNITS / "cockpit-task-x.timer").write_text("[Timer]\nRandomizedDelaySec=5min\n")
+    assert m.task_options("x") == {"timeLimit": 60, "randomDelay": 5, "workdir": "/srv/x", "env": ['A=1 "q" 50%']}, m.task_options("x")
+    assert m.task_options("missing")["timeLimit"] == 0
+    m.TASK_ALERTS = Path(units) / "alerts.json"
+    m.has_systemd = lambda: False
+    m.log_change = lambda *a: None
+    for bad in ({"enabled": True, "url": "http://example.com/t"}, {"enabled": True, "url": "https://"}, {"enabled": True, "url": "https://x.test/t", "token": "a b"}):
+        try:
+            m.save_alerts(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"{bad} should be refused")
+    assert m.save_alerts({"enabled": True, "url": "https://ntfy.example/topic", "token": "tk"}) == {"enabled": True, "url": "https://ntfy.example/topic", "hasToken": True}
+    assert oct(m.TASK_ALERTS.stat().st_mode & 0o777) == "0o600", "the token file is private"
+    assert m.save_alerts({"enabled": True, "url": "https://ntfy.example/topic"})["hasToken"], "a blank token keeps the saved one"
+print("Run history, task options and alert settings tests passed.")

@@ -41,10 +41,12 @@ const PLUGINS = {plugins: {
     "disk-usage": {path: "/usr/local/share/cockpit/disk-usage", version: "2.5.3"}}, installAll: true};
 const NOW = Math.floor(Date.now() / 1000);
 const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
-const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], tasks: [
+const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Australia/Adelaide",
+    alerts: {enabled: false, url: "", hasToken: false}, tasks: [
     {id: "timer:cockpit-task-nightly-report.timer", kind: "timer", name: "Write a nightly report", unit: "cockpit-task-nightly-report.timer",
      description: "Write a nightly report", command: "echo report\necho done", user: "tester", schedule: "*-*-* 02:30:00", calendar: "*-*-* 02:30:00",
      when: "Daily at 02:30", next: NOW + 3600, last: NOW - 80000, result: "success", enabled: true, paused: false, persistent: true,
+     options: {timeLimit: 60, randomDelay: 5, workdir: "/srv/work", env: ["GREETING=hello"]},
      owner: "Settings", link: null, source: "/etc/systemd/system", createdHere: true, can: can(true, true, true, true, true)},
     {id: "timer:cockpit-media-youtube@tester.timer", kind: "timer", name: "YouTube shortcuts for tester", unit: "cockpit-media-youtube@tester.timer",
      description: "", command: "", user: "root", schedule: "hourly", when: "Hourly at :00", next: NOW + 600, last: NOW - 3000, result: "failed",
@@ -57,7 +59,17 @@ const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], tasks: [
      owner: "Cloud Sync", link: "/cloud-sync", source: "/etc/cron.d/cloud-sync", createdHere: false, can: can(true, false, false, false, true)},
     {id: "crontab:tester:bbbbbbbbbbbb:1", kind: "cron", name: "Say hello", description: "Say hello", command: "echo hello", user: "tester",
      schedule: "*/5 * * * *", when: "Every 5 minutes", next: null, last: NOW - 300, result: "success", enabled: false, paused: true,
-     owner: null, link: null, source: "crontab of tester", createdHere: false, can: can(true, true, true, true, true)}]};
+     owner: null, link: null, source: "crontab of tester", createdHere: false, can: can(true, true, true, true, true)},
+    {id: "usertimer:tester:sample-update.timer", kind: "usertimer", name: "Container auto-update", unit: "sample-update.timer", description: "",
+     command: "/usr/bin/podman auto-update", user: "tester", schedule: "*-*-* 03:00:00", when: "Daily at 03:00", next: NOW + 9000,
+     last: NOW - 60, result: "running", enabled: true, paused: false, owner: null, link: null, source: "tester's own systemd",
+     createdHere: false, can: {run: true, pause: true, edit: false, delete: false, output: true, stop: true}},
+    {id: "cron:/etc/crontab:cccccccccccc:2", kind: "cron", name: "Daily scripts in /etc/cron.daily", description: "",
+     command: "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }", user: "root", schedule: "25 6 * * *",
+     when: "Daily at 06:25", next: NOW + 20000, last: null, result: null, enabled: true, paused: false, owner: null, link: null,
+     source: "/etc/crontab", createdHere: false, scripts: ["apt-compat", "dpkg", "logrotate"], anacron: false, can: can(true, false, false, false, true)}]};
+const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
+              {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
     const runner = argv.indexOf("/usr/local/sbin/cockpit-settings-runner");
@@ -76,7 +88,13 @@ window.stubSpawn = (argv, input) => {
             if (request.schedule && request.schedule.kind === "custom" && !request.schedule.calendar) return {fail: "Enter a calendar expression."};
             return JSON.stringify({calendar: "*-*-* 02:30:00", when: "Daily at 02:30", next: ["Wed 2026-12-16 02:30:00 UTC", "Thu 2026-12-17 02:30:00 UTC"]});
         }
-        if (command === "task-output") return JSON.stringify({unit: "cockpit-task-nightly-report.service", text: "2026-12-15T02:30:00 host sh[1]: report\n"});
+        if (command === "task-output") {
+            const chosen = argv[runner + 3] || RUNS[0].id;
+            return JSON.stringify({unit: "cockpit-task-nightly-report.service", runs: RUNS, run: chosen,
+                text: chosen === RUNS[0].id ? "2026-12-15 02:30:00  report done\n" : "2026-12-13 02:30:00  slow run\n2026-12-13 03:30:00  timed out\n"});
+        }
+        if (command === "task-alerts-save") { window.savedAlerts = JSON.parse(input || "{}"); return JSON.stringify({enabled: true, url: window.savedAlerts.url, hasToken: false}); }
+        if (command === "task-alerts-test") { window.alertTested = true; return JSON.stringify({sent: true}); }
         if (command === "task-save") { window.savedTask = JSON.parse(input || "{}"); return JSON.stringify({saved: "nightly-report"}); }
         if (command && command.startsWith("task-")) return JSON.stringify({ok: true});
         return "{}";
@@ -166,23 +184,44 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".task-table tr:has-text('Discard unused') >> text=Off").count() == 1
         assert page.locator(".task-table tr:has-text('Discard unused') button:text-is('Turn on')").count() == 1
         assert page.locator(".task-table tr:has-text('YouTube') >> text=Failed").count() == 1
+        assert page.locator(".task-table tr:has-text('Container auto-update') button:text-is('Stop')").count() == 1, "a running task offers Stop"
+        assert page.locator(".task-table tr:has-text('cron.daily') >> text=Runs 3 scripts: apt-compat, dpkg, logrotate").count() == 1
+        assert page.locator("text=in the server's time zone, Australia/Adelaide").count() == 1
+        assert page.locator(".task-table th:text-is('Last status')").count() == 1
         for column in range(1, 6):  # three over two, or five in a row
             rights = page.locator(f".task-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
                 "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
-            assert len(rights) == 5 and len(set(rights)) == 1, f"action column {column} ends at {rights}"
+            assert len(rights) == 7 and len(set(rights)) == 1, f"action column {column} ends at {rights}"
         page.click(".seg button:has-text('Paused or off')")
         assert page.locator(".task-table tbody tr").count() == 2
+        page.click(".seg button:has-text('Accounts')")
+        assert page.locator(".task-table tbody tr").count() == 2
+        page.click(".seg button:has-text('Failed')")
+        assert page.locator(".task-table tbody tr").count() == 1
         page.click(".seg button:has-text('Plugins')")
         assert page.locator(".task-table tbody tr").count() == 2
         page.click(".seg button:has-text('All')")
         page.fill(".task-toolbar input", "hello")
         assert page.locator(".task-table tbody tr").count() == 1
         page.fill(".task-toolbar input", "")
-        page.click(".task-table tr:has-text('Write a nightly report') button:text-is('Output')")
-        page.wait_for_selector("pre.task-output:has-text('report')", timeout=10000)
+        page.click(".task-table tr:has-text('Write a nightly report') button:text-is('History')")
+        page.wait_for_selector("pre.task-output:has-text('report done')", timeout=10000)
+        assert page.locator(".run-table tbody tr").count() == 2 and page.locator(".run-table >> text=Timed out").count() == 1
+        page.click(".run-table tr:has-text('Timed out') button:text-is('Show output')")
+        page.wait_for_selector("pre.task-output:has-text('slow run')", timeout=10000)
         shots(page, "tasks-output", ready="pre.task-output", reload=False)
+        # Alerts: saved with the address, then a test is sent.
+        page.check(".panel:has-text('Failure alerts') input[type=checkbox]")
+        page.fill("input[aria-label='Send alerts to']", "https://ntfy.sh/example-topic")
+        page.click("button:text-is('Save and send a test')")
+        page.wait_for_function("window.alertTested", timeout=10000)
+        assert page.evaluate("window.savedAlerts") == {"enabled": True, "url": "https://ntfy.sh/example-topic"}
         page.click("button:text-is('New task')")
         page.wait_for_selector(".task-preview:has-text('Daily at 02:30')", timeout=10000)
+        page.select_option("select[aria-label='Start from']", "docker")
+        assert page.input_value("input[aria-label='Working folder']") == "/srv/compose" and page.locator(".more-options[open]").count() == 1
+        assert "docker compose pull" in page.input_value("textarea[aria-label='Command']")
+        page.select_option("select[aria-label='Start from']", "")
         page.fill("input[aria-label='Name']", "nightly-backup")
         page.fill("textarea[aria-label='Command']", "rsync -a /srv/data /mnt/backup/")
         page.select_option("select[aria-label='How often']", "weekly")
@@ -192,10 +231,23 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.savedTask", timeout=10000)
         saved = page.evaluate("window.savedTask")
         assert saved["name"] == "nightly-backup" and saved["schedule"]["kind"] == "weekly" and saved["schedule"]["days"] == ["Mon"], saved
+        assert saved["timeLimit"] == 60 and saved["workdir"] == "/srv/compose" and saved["env"] == [], saved
+        # Editing a task made here shows its extra options.
+        page.wait_for_selector(".modal", state="detached", timeout=10000)
+        page.click(".task-table tr:has-text('Write a nightly report') button:text-is('Edit')")
+        page.wait_for_selector(".more-options[open]", timeout=10000)
+        assert page.input_value("select[aria-label='Stop after']") == "60" and page.input_value("textarea[aria-label='Environment variables']") == "GREETING=hello"
+        shots(page, "tasks-edit-timer", ready=".more-options[open]", reload=False)
+        page.click(".modal button:text-is('Cancel')")
         page.click(".task-table tr:has-text('Say hello') button:text-is('Edit')")
         page.wait_for_selector("input[aria-label='Cron schedule']", timeout=10000)
         assert page.input_value("input[aria-label='Cron schedule']") == "*/5 * * * *"
         shots(page, "tasks-edit-cron", ready="input[aria-label='Cron schedule']", reload=False)
+        # Overview: a Scheduled tasks summary with the failed task.
+        page.goto(f"{base}?n=40#/overview")
+        page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)
+        page.click("button:text-is('See failed tasks')")
+        page.wait_for_selector(".seg button.on:has-text('Failed')", timeout=10000)
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
