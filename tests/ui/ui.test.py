@@ -5,6 +5,7 @@ nothing on this machine is changed. Checks that each page draws without script e
 the Plugins page lines up, and that switches and tiles are drawn properly.
 Needs: pip install playwright, and Google Chrome. With UI_SHOTS set to a folder, it also
 saves screenshots of every page at two widths, light and dark, for reviewing layout."""
+import json
 import functools
 import http.server
 import os
@@ -81,6 +82,22 @@ const HOOKS = {systemd: true, timezone: "Australia/Adelaide", accounts: ["root",
             {id: "report-now", name: "Report now", description: "Report now", kind: "task", task: "timer:cockpit-task-nightly-report.timer",
              taskName: "Write a nightly report", user: "root", allowGet: true, enabled: false, timeLimit: 0,
              urls: ["https://100.64.0.5:9091/hook/" + "t".repeat(43)], last: null, result: null, lastCall: null}]};
+const rule = (name, priority, direction, action, ports, protocol, source, extra = {}) => ({name, priority, direction, action,
+    destinationPorts: ports, protocol, source, sourcePorts: "*", destination: {kind: "any"}, iface: "", description: "", ...extra});
+const FW = {installed: true, canInstall: true, firewalld: false, active: true, cockpitPort: 9090, sshPort: 22, timezone: "Australia/Adelaide",
+    interfaces: ["lo", "eth0", "tailscale0"], lockout: false, access: {cockpit: "some", ssh: "anywhere"},
+    defaults: {incoming: "deny", outgoing: "allow", routed: "deny", ipv6: true, logging: "low"},
+    tags: {Tailscale: ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], PrivateNetworks: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"], LocalNetwork: ["192.0.2.0/24"]},
+    rules: [rule("Allow-SSH", 100, "inbound", "allow", "22", "tcp", {kind: "any"}, {description: "Keeps SSH reachable"}),
+            rule("AllowTailscaleCockpitInbound", 110, "inbound", "allow", "9090", "tcp", {kind: "tag", tag: "Tailscale"}),
+            rule("Deny-Bad-Host", 120, "inbound", "deny", "*", "any", {kind: "ip", addresses: ["198.51.100.7", "203.0.113.0/24"]}),
+            rule("Block-SMTP", 200, "outbound", "deny", "25", "tcp", {kind: "any"}),
+            rule("Allow-Old-App", 130, "inbound", "allow", "7000", "tcp", {kind: "any"}, {enabled: false})],
+    foreign: [{spec: "allow OpenSSH", comment: ""}],
+    ports: [{port: 22, proto: "tcp", process: "sshd", addresses: ["all"], allowed: "anywhere"},
+            {port: 8096, proto: "tcp", process: "EmbyServer", addresses: ["all"], allowed: null},
+            {port: 9090, proto: "tcp", process: "systemd", addresses: ["all"], allowed: "some"}],
+    blocked: [{at: NOW - 120, from: "203.0.113.50", to: "192.0.2.10", proto: "tcp", port: "3389", iface: "eth0"}]};
 const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 window.stubSpawn = (argv, input) => {
@@ -106,6 +123,15 @@ window.stubSpawn = (argv, input) => {
             return JSON.stringify({unit: "cockpit-task-nightly-report.service", runs: RUNS, run: chosen,
                 text: chosen === RUNS[0].id ? "2026-12-15 02:30:00  report done\n" : "2026-12-13 02:30:00  slow run\n2026-12-13 03:30:00  timed out\n"});
         }
+        if (command === "firewall") return JSON.stringify(FW);
+        if (command === "firewall-rules") {
+            const request = JSON.parse(input || "{}");
+            window.fwRequests = (window.fwRequests || []).concat([request]);
+            if (request.rule && request.rule.action === "deny" && request.rule.destinationPorts === "*" && !request.acceptLockout)
+                return {fail: "LOCKOUT: After this change no inbound rule allows Cockpit's port 9090."};
+            return JSON.stringify({changed: "saved"});
+        }
+        if (command === "firewall-enable" || command === "firewall-settings") { window.fwOther = JSON.parse(input || "{}"); return JSON.stringify({active: true, added: [], changed: []}); }
         if (command === "hooks") return JSON.stringify(HOOKS);
         if (command === "hook-save") { window.savedHook = JSON.parse(input || "{}"); return JSON.stringify({saved: window.savedHook.name || "deploy-site"}); }
         if (command === "listener-save") { window.savedListener = JSON.parse(input || "{}"); return JSON.stringify(HOOKS.listener); }
@@ -133,7 +159,7 @@ window.stubSpawn = (argv, input) => {
 };
 """ % (VERSION, VERSION, VERSION)
 PAGE_TITLES = {"overview": "Overview", "updates": "Package Updates", "release": "Release Upgrade",
-               "schedule": "Automatic Updates", "logs": "Logs", "tasks": "Scheduled tasks", "webhooks": "Webhooks", "plugins": "Plugins", "settings": "Settings"}
+               "schedule": "Automatic Updates", "logs": "Logs", "tasks": "Scheduled tasks", "webhooks": "Webhooks", "firewall": "Firewall", "plugins": "Plugins", "settings": "Settings"}
 
 
 def shots(page, name, ready="h1", reload=True):
@@ -309,6 +335,73 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.savedListener", timeout=10000)
         listener = page.evaluate("window.savedListener")
         assert sorted(listener.pop("binds")) == ["addr:192.0.2.10", "iface:tailscale0"] and listener == {"enabled": True, "port": 9091, "tls": True}, listener
+        # Firewall: NSG-style rule tables with default rules, the rule editor, and confirming a lockout.
+        page.goto(f"{base}?n=70#/firewall")
+        page.wait_for_selector(".fw-table tr:has-text('AllowTailscaleCockpitInbound') >> text=Tailscale", timeout=10000)
+        assert page.locator(".fw-table tbody tr:not(.default-rule)").count() == 4
+        assert page.locator(".fw-table tr:has-text('Allow-Old-App') >> text=Disabled").count() == 1
+        assert page.locator(".fw-table tr:has-text('Allow-Old-App') button:text-is('Enable')").count() == 1
+        assert page.locator(".fw-table tr.default-rule").count() == 4 and page.locator(".fw-table >> text=DenyAllInBound").count() == 1
+        assert page.locator(".fw-table tr:has-text('Deny-Bad-Host') >> text=+1").count() == 1
+        assert page.locator(".ports-table tr:has-text('EmbyServer') >> text=Blocked").count() == 1
+        for column in (1, 2, 3):
+            rights = page.locator(f".fw-table tbody tr:not(.default-rule) .fw-actions > :nth-child({column})").evaluate_all(
+                "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
+            assert len(set(rights)) == 1, f"firewall action column {column} lines up: {rights}"
+        clipped = page.evaluate("""[...document.querySelectorAll('.fw-table .fw-actions .btn')].filter(b => {
+            const td = b.closest('td'), c = td.getBoundingClientRect(), r = b.getBoundingClientRect(), pad = parseFloat(getComputedStyle(td).paddingLeft); return r.left < c.left + pad - 1 || r.right > c.right + 1 }).length""")
+        assert clipped == 0, f"{clipped} firewall buttons stick out of their cell"
+        shots(page, "firewall", ready=".fw-table", reload=False)
+        page.click(".seg button:has-text('Outbound security rules')")
+        assert page.locator(".fw-table tbody tr:not(.default-rule)").count() == 1 and page.locator(".fw-table >> text=AllowAllOutBound").count() == 1
+        page.click(".seg button:has-text('Inbound security rules')")
+        page.click(".ports-table tr:has-text('EmbyServer') button:text-is('Add inbound rule')")
+        page.wait_for_selector(".modal input[aria-label='Destination port ranges']", timeout=10000)
+        assert page.input_value(".modal input[aria-label='Destination port ranges']") == "8096" and page.input_value(".modal input[aria-label='Priority']") == "140"
+        page.click(".modal [aria-label='Source'] button:text-is('Service tag')")
+        page.select_option(".modal select[aria-label='Source service tag']", "Tailscale")
+        shots(page, "firewall-rule", ready=".modal", reload=False)
+        page.locator(".modal button:text-is('Add')").click()
+        page.wait_for_function("window.fwRequests && window.fwRequests.length === 1", timeout=10000)
+        saved = page.evaluate("window.fwRequests[0]")["rule"]
+        assert saved["destinationPorts"] == "8096" and saved["protocol"] == "tcp" and saved["source"] == {"kind": "tag", "tag": "Tailscale"} \
+            and saved["priority"] == 140 and saved["name"] == "Allow-EmbyServer-8096" and saved["direction"] == "inbound", saved
+        page.wait_for_selector(".overlay", state="detached", timeout=10000)
+        page.click("button:text-is('Add')")
+        page.select_option(".modal select[aria-label='Service']", "HTTPS")
+        assert page.input_value(".modal input[aria-label='Destination port ranges']") == "443"
+        assert page.input_value(".modal input[aria-label='Name']") == "AllowAnyHTTPSInbound", page.input_value(".modal input[aria-label='Name']")
+        page.fill(".modal input[aria-label='Destination port ranges']", "*")
+        page.click(".modal [aria-label='Action'] button:text-is('Deny')")
+        page.once("dialog", lambda d: d.accept())
+        page.locator(".modal button:text-is('Add')").click()
+        page.wait_for_function("window.fwRequests.length === 3", timeout=10000)
+        assert page.evaluate("window.fwRequests[2]")["acceptLockout"] is True, "a lockout is only made after confirming"
+        page.wait_for_selector(".overlay", state="detached", timeout=10000)
+        page.click(".fw-table tr:has-text('Allow-Old-App') button:text-is('Enable')")
+        page.wait_for_function("window.fwRequests.length === 4", timeout=10000)
+        assert page.evaluate("window.fwRequests[3]") == {"op": "toggle", "name": "Allow-Old-App", "enabled": True}
+        # Export downloads the rules; Import reads an Azure NSG rule list.
+        with page.expect_download() as download:
+            page.click("button:text-is('Export')")
+        exported = json.loads(Path(download.value.path()).read_text())
+        assert exported["format"] == "cockpit-settings-firewall" and len(exported["rules"]) == 5 and exported["defaults"]["incoming"] == "deny"
+        azure = [{"name": "AllowHTTPS", "properties": {"priority": 300, "direction": "Inbound", "access": "Allow", "protocol": "Tcp",
+                  "sourceAddressPrefix": "Internet", "sourcePortRange": "*", "destinationAddressPrefix": "*", "destinationPortRange": "443"}},
+                 {"name": "AllowVnet", "properties": {"priority": 310, "direction": "Inbound", "access": "Allow", "protocol": "*",
+                  "sourceAddressPrefix": "VirtualNetwork", "sourcePortRange": "*", "destinationAddressPrefix": "*", "destinationPortRanges": ["80", "8000-8100"]}},
+                 {"name": "DenyPing", "properties": {"priority": 320, "direction": "Inbound", "access": "Deny", "protocol": "Icmp",
+                  "sourceAddressPrefix": "*", "sourcePortRange": "*", "destinationAddressPrefix": "*", "destinationPortRange": "*"}}]
+        page.click("button:text-is('Import')")
+        page.set_input_files(".modal input[type=file]", files=[{"name": "nsg.json", "mimeType": "application/json", "buffer": json.dumps(azure).encode()}])
+        page.wait_for_selector(".fw-import-preview >> text=2 rules", timeout=10000)
+        assert page.locator(".fw-import-preview >> text=DenyPing: protocol Icmp").count() == 1
+        shots(page, "firewall-import", ready=".fw-import-preview table", reload=False)
+        page.locator(".modal button:text-is('Import')").click()
+        page.wait_for_function("window.fwRequests.length === 5", timeout=10000)
+        loaded = page.evaluate("window.fwRequests[4]")
+        assert loaded["op"] == "load" and loaded["mode"] == "merge" and [r["name"] for r in loaded["rules"]] == ["AllowHTTPS", "AllowVnet"]
+        assert loaded["rules"][1]["source"] == {"kind": "tag", "tag": "LocalNetwork"} and loaded["rules"][1]["destinationPorts"] == "80,8000-8100"
         # Overview: a Scheduled tasks summary with the failed task.
         page.goto(f"{base}?n=40#/overview")
         page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)

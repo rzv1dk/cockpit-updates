@@ -426,3 +426,26 @@ ul.failed-tasks { margin: 0 0 8px; padding-left: 18px; }
 .bind-addr.included { color: var(--muted); }
 h3.minor { font-size: 13px; margin: 4px 0 8px; }
 .help.bad { color: var(--bad); }
+.fw-overview { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)) auto; gap: 12px 16px; align-items: center; }
+.fw-overview > div { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; min-width: 0; }
+.fw-table { table-layout: fixed; width: 100%; }
+.fw-table col.c-prio { width: 4.8rem; }
+.fw-table col.c-port { width: 6.5rem; }
+.fw-table col.c-proto { width: 5.2rem; }
+.fw-table col.c-end { width: 9rem; }
+.fw-table col.c-action { width: 6.2rem; }
+.fw-table col.c-fwact { width: 12rem; }
+.fw-table td.act { overflow: visible; }
+.fw-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-table td > div { overflow: hidden; text-overflow: ellipsis; }
+.fw-table tr.default-rule td { color: var(--muted); background: var(--panel-2); }
+.fw-actions { display: grid; grid-template-columns: 4.8rem 4.8rem; gap: .4rem; justify-content: end; }
+@media (min-width: 1500px) {
+    .fw-table col.c-fwact { width: 16.8rem; }
+    .fw-actions { grid-template-columns: 4.2rem 4.8rem 4.6rem; }
+}
+.fw-actions > .btn { width: 100%; justify-content: center; padding: 0; }
+@media (max-width: 1100px) { .fw-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+ul.foreign { margin: 0 0 8px; padding-left: 18px; font-size: 12px; }
+.nsg-form .seg { align-self: flex-start; }
+.fw-import-preview .ports-table { max-height: 260px; display: block; overflow: auto; }

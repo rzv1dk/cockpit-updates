@@ -22,6 +22,12 @@ const SYS = (() => {
         if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
         return JSON.parse(await run([RUNNER, `task-${action}`, id, ...(run_ ? [run_] : [])]));
     }
+    const firewall = async () => JSON.parse(await run([RUNNER, "firewall"]));
+    const firewallRules = async request => JSON.parse(await runWith([RUNNER, "firewall-rules"], request));
+    const firewallEnable = async request => JSON.parse(await runWith([RUNNER, "firewall-enable"], request));
+    const firewallSettings = async request => JSON.parse(await runWith([RUNNER, "firewall-settings"], request));
+    const firewallDisable = async () => JSON.parse(await run([RUNNER, "firewall-disable"]));
+    const firewallInstall = async () => JSON.parse(await run([RUNNER, "firewall-install"]));
     const hooks = async () => JSON.parse(await run([RUNNER, "hooks"]));
     async function hookAction(action, name, run_ = null) {
         if (!["run", "stop", "delete", "enable", "disable", "output"].includes(action) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) throw new Error("Invalid webhook action.");
@@ -190,5 +196,5 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
     }
     return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview, alertsSave, alertsTest, hooks, hookAction, hookSave, listenerSave };
+        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview, alertsSave, alertsTest, hooks, hookAction, hookSave, listenerSave, firewall, firewallRules, firewallEnable, firewallSettings, firewallDisable, firewallInstall };
 })();
