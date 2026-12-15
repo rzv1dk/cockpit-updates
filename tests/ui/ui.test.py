@@ -73,7 +73,8 @@ const HOOKS = {systemd: true, timezone: "Australia/Adelaide", accounts: ["root",
     tasks: [{id: "timer:cockpit-task-nightly-report.timer", name: "Write a nightly report"}],
     listener: {enabled: true, port: 9091, tls: true, binds: ["iface:tailscale0"], active: "active", problem: "", certificate: true, firewall: "",
         interfaces: [{interface: "lo", addresses: ["127.0.0.1"], up: true}, {interface: "eth0", addresses: ["192.0.2.10"], up: true},
-                     {interface: "tailscale0", addresses: ["100.64.0.5"], up: true}]},
+                     {interface: "tailscale0", addresses: ["100.64.0.5", "fd7a:115c:a1e0::5"], up: true},
+                     {interface: "docker0", addresses: ["172.17.0.1"], up: false}, {interface: "veth1a2b3c", addresses: [], up: true}]},
     hooks: [{id: "deploy-site", name: "Deploy the site", description: "Deploy the site", kind: "command", command: "cd /srv/site && git pull",
              user: "tester", allowGet: false, enabled: true, timeLimit: 15, urls: ["https://100.64.0.5:9091/hook/" + "s".repeat(43)],
              last: NOW - 600, result: "success", lastCall: {at: NOW - 600, from: "100.64.0.9", code: 202}},
@@ -297,7 +298,13 @@ with tempfile.TemporaryDirectory() as folder:
         assert hook["kind"] == "task" and hook["task"] == "timer:cockpit-task-nightly-report.timer" and hook["name"] == "report-now-2", hook
         page.wait_for_selector(".overlay", state="detached", timeout=10000)
         assert page.locator(".bind-list input[value='iface:tailscale0']").is_checked()
+        assert page.locator(".bind-list input[value='addr:100.64.0.5']").is_disabled(), "a chosen interface includes its addresses"
+        assert page.locator(".bind-list input[value^='iface:veth']").count() == 0, "container links are left out"
+        names = page.locator(".bind-if .bind-name .mono").all_inner_texts()
+        assert names == ["tailscale0", "eth0", "docker0", "lo"], names
         page.check(".bind-list input[value='addr:192.0.2.10']")
+        page.locator(".panel:has-text('Listener')").scroll_into_view_if_needed()
+        shots(page, "webhooks-listener", ready=".bind-list", reload=False)
         page.click(".panel:has-text('Listener') button:text-is('Save')")
         page.wait_for_function("window.savedListener", timeout=10000)
         listener = page.evaluate("window.savedListener")

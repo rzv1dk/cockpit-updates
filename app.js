@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -932,18 +932,44 @@ function listenerPanel(l) {
     const tls = h("select", { "aria-label": "Protocol" }, [["https", "HTTPS, with Cockpit's certificate"], ["http", "HTTP (only on a private network such as Tailscale, or behind a proxy)"]]
         .map(([v, t]) => h("option", { value: v, selected: (v === "https") === l.tls }, t)));
     const all = l.binds.includes("all");
-    const allBox = h("input", { type: "radio", name: "bindmode", value: "all", checked: all });
-    const someBox = h("input", { type: "radio", name: "bindmode", value: "some", checked: !all });
-    const picks = h("div", { class: "bind-list", hidden: all }, l.interfaces.map(i => h("div", { class: "bind-if" },
-        h("label", { class: "check" }, h("input", { type: "checkbox", value: `iface:${i.interface}`, checked: l.binds.includes(`iface:${i.interface}`) }),
-            h("strong", {}, i.interface), h("span", { class: "sub" }, i.up ? "" : " (down)"), h("span", { class: "sub" }, " · the whole interface")),
-        i.addresses.map(a => h("label", { class: "check bind-addr" }, h("input", { type: "checkbox", value: `addr:${a}`, checked: l.binds.includes(`addr:${a}`) }),
-            h("span", { class: "mono" }, a))))));
-    const toggle = () => { picks.hidden = allBox.checked };
-    allBox.addEventListener("change", toggle); someBox.addEventListener("change", toggle);
+    const mode = h("div", { class: "seg bind-mode", role: "radiogroup", "aria-label": "Listen on" });
+    const picks = h("div", { class: "bind-list", hidden: all });
+    const setMode = everything => {
+        mode.querySelectorAll("button").forEach(b => { b.classList.toggle("on", (b.dataset.mode === "all") === everything); b.setAttribute("aria-checked", String((b.dataset.mode === "all") === everything)) });
+        picks.hidden = everything;
+    };
+    mode.append(...[["all", "All addresses"], ["some", "Chosen interfaces or addresses"]].map(([v, t]) =>
+        h("button", { type: "button", class: "btn", role: "radio", "data-mode": v, onclick: () => setMode(v === "all") }, t)));
+    const ifaceLabel = name => name === "lo" ? "This server only" : /^tailscale/.test(name) ? "Tailscale"
+        : /^(wg|tun|tap)/.test(name) ? "VPN" : /^(docker|br-|virbr|cni|podman)/.test(name) ? "Containers"
+        : /^(wl|wlan)/.test(name) ? "Wi-Fi" : /^(en|eth)/.test(name) ? "Network" : "";
+    const order = i => i.interface === "lo" ? 3 : /^tailscale/.test(i.interface) ? 0 : ifaceLabel(i.interface) === "Network" || ifaceLabel(i.interface) === "Wi-Fi" ? 1 : 2;
+    const interfaces = l.interfaces.filter(i => !/^veth/.test(i.interface)).sort((a, b) => order(a) - order(b) || a.interface.localeCompare(b.interface));
+    for (const i of interfaces) {
+        const whole = h("input", { type: "checkbox", value: `iface:${i.interface}`, checked: l.binds.includes(`iface:${i.interface}`) });
+        const addresses = i.addresses.map(a => h("label", { class: "check bind-addr" },
+            h("input", { type: "checkbox", value: `addr:${a}`, checked: l.binds.includes(`addr:${a}`) }), h("span", { class: "mono" }, a)));
+        addresses.forEach(label => { const box = label.querySelector("input"); box.dataset.own = box.checked ? "1" : "" });
+        const sync = () => addresses.forEach(label => {
+            const box = label.querySelector("input");
+            if (whole.checked && !box.disabled) box.dataset.own = box.checked ? "1" : "";
+            box.checked = whole.checked || box.dataset.own === "1";  // shown ticked while the interface covers it
+            box.disabled = whole.checked;
+            label.classList.toggle("included", whole.checked);
+            label.title = whole.checked ? "Included: the whole interface is chosen" : "";
+        });
+        whole.addEventListener("change", sync);
+        sync();
+        picks.append(h("div", { class: "bind-if" },
+            h("label", { class: "check bind-name" }, whole, h("span", { class: "mono strong" }, i.interface),
+                ifaceLabel(i.interface) ? h("span", { class: "sub" }, ifaceLabel(i.interface)) : null),
+            h("span", {}, i.up ? null : badge("Down")),
+            h("div", { class: "bind-addrs" }, addresses.length ? addresses : h("span", { class: "sub" }, "No addresses right now"))));
+    }
+    setMode(all);
     const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
     const save = async () => {
-        const binds = allBox.checked ? ["all"] : [...picks.querySelectorAll("input:checked")].map(i => i.value);
+        const binds = picks.hidden ? ["all"] : [...picks.querySelectorAll("input:checked:not(:disabled)")].map(i => i.value);
         state.hooksBusy = true; render();
         try {
             await SYS.listenerSave({ enabled: enabled.checked, port: Number(port.value), tls: tls.value === "https", binds });
@@ -961,8 +987,8 @@ function listenerPanel(l) {
             row("", h("label", { class: "check" }, enabled, " Accept webhook calls")),
             row("Port", port, h("span", { class: "help" }, "Cockpit uses 9090; 9091 is a good choice.")),
             row("Protocol", tls, l.certificate ? null : h("span", { class: "help bad" }, "Cockpit's certificate wasn't found, so only HTTP is possible.")),
-            row("Listen on", h("label", { class: "check" }, allBox, " All addresses"), h("label", { class: "check" }, someBox, " Only these interfaces or addresses:"), picks,
-                h("span", { class: "help" }, "Choose an interface (such as tailscale0) to take calls on all its addresses, even if they change, or single addresses."))),
+            row("Listen on", mode, picks,
+                h("span", { class: "help" }, "Tick an interface to take calls on all its addresses, even if they change, or tick single addresses."))),
         h("div", { class: "toolbar" }, button(state.hooksBusy ? "Saving…" : "Save", () => void save(), { kind: "primary", disabled: state.hooksBusy })));
 }
 function webhooksPage() {
