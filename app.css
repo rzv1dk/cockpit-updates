@@ -469,3 +469,6 @@ h3.minor { font-size: 13px; margin: 4px 0 8px; }
 .form .frow > label.lbl { color: var(--muted); text-align: right; }
 .form .ctl input[type=url], .form .ctl input.wide { width: 100%; max-width: 460px; }
 .form .frow:has(.notify-events) > .lbl { align-self: start; padding-top: 2px; }
+.ov-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; align-items: start; margin-bottom: 16px; }
+.ov-cols .panel { margin: 0; }
+td.nowrap { white-space: nowrap; }

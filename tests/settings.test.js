@@ -10,8 +10,10 @@ const cockpit={spawn:(args,opts)=>{
     return Promise.resolve("{}");
 },user:()=>Promise.resolve({name:"tester"}),file:()=>({read:()=>Promise.resolve(new Uint8Array([1,2,3])),close(){}})};
 cockpit.transport={wait:fn=>fn(),host:"localhost",csrf_token:"test",uri:path=>`https://nas/cockpit/${path}`};
+if(!doc.createElementNS)doc.createElementNS=(ns,tag)=>Object.assign(doc.createElement(tag),{setAttribute(){},set innerHTML(v){}});
 const ctx=vm.createContext({cockpit,document:doc,Node:N,console,URL,TextEncoder,btoa,setTimeout:()=>0,clearTimeout(){}});
 vm.runInContext(fs.readFileSync(path.join(__dirname,"..","system.js"),"utf8")+"\n"+fs.readFileSync(path.join(__dirname,"..","app.js"),"utf8"),ctx);
+vm.runInContext('Kit={tiles:(items)=>h("div",{},items.filter(Boolean).map(i=>[i.label," ",i.value," ",i.sub||""])),toast(){},confirm:async()=>true,lockScreen:()=>h("div",{},"Administrative access needed"),watchAdmin(){}};',ctx);
 const nodes=n=>Array.isArray(n)?n.flatMap(nodes):n instanceof N?[n,...n.children.flatMap(nodes)]:[];
 const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatMap(words):[String(n)];
 (async()=>{

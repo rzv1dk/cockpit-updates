@@ -325,14 +325,40 @@ function updateScheduleSummary(d) {
                 h("td", {}, row.name), h("td", {}, row.state || "Unknown"), h("td", {}, time(row.next)),
                 h("td", {}, time(row.last)), h("td", {}, time(row.result)), h("td", {}, row.reboot))))));
 }
+const ACTION_NAMES = { update: "Refresh package lists", upgrade: "Install updates", preview: "Preview updates", scheduled: "Scheduled updates",
+    preflight: "Release preflight", release: "Release upgrade" };
 function overview(d) {
-    return [title("Overview", "Patching and release upgrades for Debian and Ubuntu."), warnings(d),
-        panel("System", h("p", {}, d.os.name, ` · ${d.os.host}`),
+    const p = state.packages, r = state.releaseAvailable, n = state.notify;
+    if (!n && !state.notifyBusy && !state.notifyError) { state.notifyBusy = true; void loadNotify().finally(() => { state.notifyBusy = false }) }
+    const go = page => () => cockpit.location.go([page]);
+    const recent = (d.history || []).slice(0, 6);
+    const pkgValue = state.packagesBusy ? "…" : !p ? "?" : String(p.upgraded || 0);
+    return [title("Overview", "Patching and release upgrades for Debian and Ubuntu, and the plugins in this collection."), warnings(d),
+        d.rebootRequired ? banner("warn", "A restart is needed to finish installing updates.") : null,
+        Kit.tiles([
+            { icon: icon("updates"), color: p?.upgraded ? "amber" : "green", label: "Package updates", value: pkgValue,
+              sub: !p ? "not checked yet" : p.upgraded ? `ready${p.held ? ` · ${p.held} held back` : ""}` : "up to date", onclick: go("updates") },
+            { icon: icon("release"), color: r?.state === "available" ? "blue" : "slate", label: "Release upgrade",
+              value: state.releaseBusy ? "…" : !r ? "?" : r.state === "available" ? r.version : "None",
+              sub: !r ? "not checked yet" : r.state === "available" ? (r.codename || "available") : "on the latest release", onclick: go("release") },
+            { icon: icon("schedule"), color: d.schedule.enabled ? "green" : "slate", label: "Automatic updates", value: d.schedule.enabled ? d.schedule.time : "Off",
+              sub: d.schedule.enabled ? "daily" : "turn on in Automatic Updates", onclick: go("schedule") },
+            { icon: icon("plugins"), color: "violet", label: "Plugins", value: String(SYS.PLUGINS.length), sub: "in this collection", onclick: go("plugins") },
+            { icon: icon("shield"), color: n?.enabled ? "green" : "slate", label: "Notifications", value: !n ? "…" : n.enabled ? "On" : "Off",
+              sub: n?.enabled ? `${Object.values(n.events).filter(Boolean).length} kinds of event` : "turn on in Settings", onclick: go("settings") }], "Status"),
+        h("div", { class: "ov-cols" },
+            panel("Recent activity", recent.length ? h("table", { class: "grid" }, h("tbody", {}, recent.map(x => h("tr", {},
+                h("td", {}, h("div", { class: "name" }, ACTION_NAMES[x.action] || x.action), h("div", { class: "sub" }, x.user ? `by ${x.user}` : "")),
+                h("td", { class: "nowrap sub" }, x.started ? new Date(x.started * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""),
+                h("td", {}, badge(x.status === "ok" ? "Succeeded" : x.status === "running" ? "Running" : "Failed", x.status === "ok" ? "ok" : x.status === "running" ? "" : "bad"))))))
+                : h("p", { class: "help" }, "Nothing has run yet."),
+                h("p", {}, button("Open Logs", go("logs")))),
+            panel("System", h("p", {}, d.os.name, ` · ${d.os.host}`),
             h("p", {}, "Cron: ", badge(d.cron === "active" ? "Running" : "Not running", d.cron === "active" ? "ok" : "bad"),
                 ` · starts at boot: ${d.cronEnabled === "enabled" ? "yes" : "no"}`),
             h("p", {}, "Daily update schedule: ", badge(d.schedule.enabled ? `Daily ${d.schedule.time}` : "Disabled", d.schedule.enabled ? "ok" : "")),
-            h("p", { class: "help" }, "Routine updates use apt-get upgrade without package removals. Release upgrades are separate and are never scheduled.")),
-        tasksSummary(), extractPanel(d), packageSummary(), releaseSummary(),
+            h("p", { class: "help" }, "Routine updates use apt-get upgrade without package removals. Release upgrades are separate and are never scheduled."))),
+        tasksSummary(), extractPanel(d),
         typeof PluginUpdate === "undefined" ? null : panel("Updates version", PluginUpdate.panel({ name: "Updates",
             repo: "rzv1dk/cockpit-settings", installer: "settings", version: VERSION, versionFile: "VERSION" })),
         h("p", { class: "help" }, "The other plugins are checked and updated on ", h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"), ".")];
