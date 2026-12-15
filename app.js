@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.7.0";
+const VERSION = "0.7.1";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -389,7 +389,7 @@ function schedulePage(d) {
             h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-settings entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
 }
 /* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
-const FEED_SOURCES = { all: "All sources", changes: "Changes in Settings, Network and Scheduled Tasks", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
+const FEED_SOURCES = { all: "All sources", changes: "Changes in Settings and its plugins", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
                        packages: "Packages", tasks: "Scheduled tasks and webhooks" };
 const SOURCE_BADGES = { changes: ["Change", "info"], system: ["System", ""], firewall: ["Firewall", "warn"], signins: ["Sign-in", ""],
                         packages: ["Packages", "ok"], tasks: ["Tasks", "info"] };
@@ -476,7 +476,7 @@ function settingsPage(d) {
 }
 /* ---------- Scheduled tasks and webhooks are in their own plugin, Scheduled Tasks ---------- */
 const SCHEDULED_TASKS = "/cockpit-scheduled-tasks";
-const openScheduledTasks = (page = "") => cockpit.jump(page === "webhooks" ? `${SCHEDULED_TASKS}/webhooks` : SCHEDULED_TASKS);
+const openScheduledTasks = (page = "") => cockpit.jump(page === "webhooks" ? "/cockpit-webhooks" : SCHEDULED_TASKS);
 async function loadTasks() {
     if (state.tasksBusy) return;
     state.tasksBusy = true;
@@ -510,7 +510,7 @@ function movedPage(which) {
     return [title(tasks ? "Scheduled tasks" : "Webhooks", "This has moved."),
         panel(tasks ? "Scheduled tasks are in Scheduled Tasks" : "Webhooks are in Webhooks",
             h("p", {}, tasks ? "Scheduled tasks and failure alerts have their own page now, Scheduled Tasks, under System in Cockpit's menu."
-                : "Webhooks and their listener have their own page now, Webhooks, under System in Cockpit's menu. Installing the Scheduled Tasks plugin adds it."),
+                : "Webhooks and their listener have their own plugin now, Webhooks, under System in Cockpit's menu."),
             h("p", { class: "help" }, "Installing it moves your tasks, webhooks, alerts and listener over unchanged; tasks keep running throughout."),
             h("div", { class: "toolbar" }, button(tasks ? "Open Scheduled Tasks" : "Open Webhooks", () => openScheduledTasks(which), { kind: "primary" }),
                 button("Install from Plugins", () => cockpit.location.go(["plugins"]))))];
@@ -555,7 +555,8 @@ const REMOVE_NOTES = {
     "media-manager": "Its pages, helpers, background services and downloaded releases are deleted. Its settings, saved connections, queues and your media are kept, so installing it again picks up where you left off.",
     "storage-console": "Its pages are deleted (with its package, where it was installed with apt). Users, groups, shares, NFS exports and services are not changed.",
     "cloud-sync": "Its pages and their update backups are deleted. Its jobs, schedules, credentials and job runner are kept, so scheduled jobs keep running.",
-    "scheduled-tasks": "Its pages (Scheduled Tasks and Webhooks) and helper are deleted. Tasks keep running; failure alerts and the webhook listener, which need its helper, are turned off. Its settings and logs are kept in /etc/cockpit-scheduled-tasks and /var/log/cockpit-scheduled-tasks.",
+    "scheduled-tasks": "Its page and helper are deleted. Tasks keep running; failure alerts, which need its helper, are turned off. Its settings and logs are kept in /etc/cockpit-scheduled-tasks and /var/log/cockpit-scheduled-tasks.",
+    "webhooks": "Its page and helper are deleted, and the listener is turned off, so webhook links stop answering. Webhooks' settings and logs are kept in /etc/cockpit-webhooks and /var/log/cockpit-webhooks.",
     "network": "Its pages and helper are deleted. The firewall, port forwarding, proxies and Tailscale keep running as they are, and their settings are kept in /etc/cockpit-network.",
     "settings": "Its pages, helper and daily update schedule are deleted, and this page closes. Its logs and settings are kept. To get it back, run the installer from the command line.",
 };

@@ -217,7 +217,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks"
         page.goto(f"{base}?n=31#/webhooks")
         page.click("button:text-is('Open Webhooks')")
-        assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks/webhooks"
+        assert page.evaluate("window.jumped") == "/cockpit-webhooks"
         # The Overview still summarises tasks, from Scheduled Tasks' helper.
         page.goto(f"{base}?n=32#/overview")
         page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update the Cockpit plugins from their latest GitHub releases:
-# Media Manager, Storage Console, Cloud Sync, Scheduled Tasks (with Webhooks), Network (with Tailscale) and Settings. Running it again updates
+# Media Manager, Storage Console, Cloud Sync, Webhooks, Scheduled Tasks, Network (with Tailscale) and Settings. Running it again updates
 # whatever is out of date; settings, jobs, media and logs are never touched.
 #
 #   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user NAME
@@ -8,7 +8,7 @@
 # --user NAME   the Cockpit account you sign in with (default: the sudo user). Cloud Sync
 #               and Settings are installed for this account; Media Manager's background
 #               services run as it.
-# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,scheduled-tasks,network,settings
+# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,webhooks,scheduled-tasks,network,settings
 #               (old names still work: system for settings, tailscale for network)
 # --skip LIST   all except these
 # --no-deps     don't install packages with apt (Cockpit, Python, ffmpeg and so on)
@@ -21,7 +21,7 @@
 set -eu
 
 OWNER="rzv1dk"
-ALL="media-manager storage-console cloud-sync scheduled-tasks network settings"
+ALL="media-manager storage-console cloud-sync webhooks scheduled-tasks network settings"
 user="${SUDO_USER:-}" only="" skip="" deps=1 remove=""
 # Test hooks only: read releases from a local folder and install under a prefix.
 RELEASES="${INSTALL_ALL_TEST_RELEASES:-}"
@@ -71,19 +71,21 @@ for name in $ALL; do
     selected="$selected $name"
 done
 [ -n "$selected" ] || die "nothing selected"
-# Settings 0.7 hands scheduled tasks and webhooks to the Scheduled Tasks plugin. When Settings is updated and they
-# are set up here, Scheduled Tasks comes too (first), so the webhook listener and failure alerts keep a helper.
+# Scheduled tasks moved from Settings to the Scheduled Tasks plugin, and webhooks (from Settings, then from Scheduled
+# Tasks 1.0) to the Webhooks plugin. When a plugin that used to hold them is updated and they are set up here, the new
+# home comes too, first, so the failure alerts check and the webhook listener always have a helper to run.
+add_first() { # plugin before-plugin
+    case " $selected " in *" $1 "*) ;; *) selected=$(printf '%s' "$selected" | sed "s/ $2/ $1 $2/") ;; esac
+}
 if [ -z "$remove" ]; then
-    case " $selected " in
-        *" settings "*)
-            case " $selected " in *" scheduled-tasks "*) ;; *)
-                for unit in cockpit-settings-webhooks.service cockpit-settings-task-watch.timer; do
-                    if [ -e "$ROOT/etc/systemd/system/$unit" ] || [ -d "$ROOT/etc/cockpit-settings/tasks" ] || [ -d "$ROOT/etc/cockpit-settings/webhooks" ]; then
-                        selected=$(printf '%s' "$selected" | sed 's/ settings/ scheduled-tasks settings/'); break
-                    fi
-                done ;;
-            esac ;;
-    esac
+    if [ -e "$ROOT/etc/systemd/system/cockpit-settings-webhooks.service" ] || [ -e "$ROOT/etc/cockpit-settings/webhooks.json" ] ||
+       [ -e "$ROOT/etc/systemd/system/cockpit-scheduled-tasks-webhooks.service" ] || [ -e "$ROOT/etc/cockpit-scheduled-tasks/webhooks.json" ]; then
+        case " $selected " in *" scheduled-tasks "*) add_first webhooks scheduled-tasks ;; esac
+        case " $selected " in *" settings "*) add_first webhooks settings ;; esac
+    fi
+    if [ -e "$ROOT/etc/systemd/system/cockpit-settings-task-watch.timer" ] || [ -d "$ROOT/etc/cockpit-settings/tasks" ]; then
+        case " $selected " in *" settings "*) add_first scheduled-tasks settings ;; esac
+    fi
 fi
 
 if [ "$deps" = 1 ] && [ -z "$ROOT" ]; then
@@ -194,6 +196,31 @@ do_settings() {
     tag=$1
     per_user_archive cockpit-settings "$tag" "cockpit-settings-$tag.tar.gz" cockpit-settings || return
     finish_settings "$TMP/cockpit-settings/x/cockpit-settings"
+}
+
+do_webhooks() {
+    tag=$1
+    per_user_archive cockpit-webhooks "$tag" "cockpit-webhooks-$tag.tar.gz" cockpit-webhooks || return
+    finish_webhooks "$TMP/cockpit-webhooks/x/cockpit-webhooks"
+}
+
+# Webhooks took over Settings' (and Scheduled Tasks 1.0's) webhooks: install its helper, then move them over.
+finish_webhooks() {
+    stage=$1
+    [ -f "$stage/cockpit-webhooks-runner" ] || { say "  cockpit-webhooks-runner is missing"; return 1; }
+    mv "$stage/cockpit-webhooks-runner" "$TMP/webhooks-runner" || return 1
+    user_install "$stage" cockpit-webhooks || return 1
+    install -d -m 0755 "$ROOT/usr/local/sbin" || return 1
+    install -m 0755 "$TMP/webhooks-runner" "$ROOT/usr/local/sbin/cockpit-webhooks-runner.new" || return 1
+    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-webhooks-runner.new" || return 1; fi
+    mv "$ROOT/usr/local/sbin/cockpit-webhooks-runner.new" "$ROOT/usr/local/sbin/cockpit-webhooks-runner" || return 1
+    if [ -z "$ROOT" ]; then
+        if out=$("$ROOT/usr/local/sbin/cockpit-webhooks-runner" migrate 2>&1); then
+            printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  moved webhooks over: $out"
+        else
+            say "  could not move webhooks over: $out"; return 1
+        fi
+    fi
 }
 
 do_scheduled_tasks() {
@@ -319,7 +346,7 @@ source_version() { # plugin source-folder
 
 package_id() {
     case "$1" in media-manager) echo disk-usage ;; settings) echo cockpit-settings ;; network) echo cockpit-network ;;
-        scheduled-tasks) echo cockpit-scheduled-tasks ;; *) echo "$1" ;; esac
+        scheduled-tasks) echo cockpit-scheduled-tasks ;; webhooks) echo cockpit-webhooks ;; *) echo "$1" ;; esac
 }
 
 # Which folder Cockpit loads each package from for this account ("name path" lines).
@@ -413,6 +440,10 @@ from_source() { # plugin source-folder version
         settings)
             stage_files "$2" "$TMP/settings-stage" app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
             finish_settings "$TMP/settings-stage" ;;
+        webhooks)
+            stage_files "$2" "$TMP/webhooks-stage" webhooks-system.js app.js app.css index.html manifest.json \
+                README.md VERSION LICENSE cockpit-webhooks-runner || return 1
+            finish_webhooks "$TMP/webhooks-stage" ;;
         scheduled-tasks)
             stage_files "$2" "$TMP/scheduled-tasks-stage" tasks-system.js app.js app.css index.html webhooks.html manifest.json \
                 README.md VERSION LICENSE cockpit-scheduled-tasks-runner || return 1
@@ -473,9 +504,9 @@ remove_plugin() { # plugin
             say "  Cloud Sync's jobs, schedules, credentials and job runner are kept, so scheduled jobs keep running." ;;
         scheduled-tasks)
             delete_from_account cockpit-scheduled-tasks || return 1
-            # Failure alerts and the webhook listener run this plugin's helper, so they go too. Tasks are plain
-            # systemd timers and cron jobs that don't need it, so they keep running; webhooks' own services stay.
-            for unit in cockpit-scheduled-tasks-watch.timer cockpit-scheduled-tasks-watch.service cockpit-scheduled-tasks-webhooks.service; do
+            # Failure alerts run this plugin's helper, so they go too. Tasks are plain systemd timers and cron jobs
+            # that don't need it, so they keep running.
+            for unit in cockpit-scheduled-tasks-watch.timer cockpit-scheduled-tasks-watch.service; do
                 if [ -e "$ROOT/etc/systemd/system/$unit" ]; then
                     if [ -z "$ROOT" ]; then systemctl disable --now "$unit" >/dev/null 2>&1 || true; fi
                     rm -f -- "$ROOT/etc/systemd/system/$unit"
@@ -487,6 +518,19 @@ remove_plugin() { # plugin
             if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
             forget_override cockpit-scheduled-tasks
             say "  Tasks keep running. Settings and logs are kept in /etc/cockpit-scheduled-tasks and /var/log/cockpit-scheduled-tasks." ;;
+        webhooks)
+            delete_from_account cockpit-webhooks || return 1
+            # The listener runs this plugin's helper, so it goes too; webhooks' own services stay, but nothing calls them.
+            if [ -e "$ROOT/etc/systemd/system/cockpit-webhooks.service" ]; then
+                if [ -z "$ROOT" ]; then systemctl disable --now cockpit-webhooks.service >/dev/null 2>&1 || true; fi
+                rm -f -- "$ROOT/etc/systemd/system/cockpit-webhooks.service"
+                if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+                say "  turned off the webhook listener"
+            fi
+            path="$ROOT/usr/local/sbin/cockpit-webhooks-runner"
+            if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
+            forget_override cockpit-webhooks
+            say "  Webhooks' settings and logs are kept in /etc/cockpit-webhooks and /var/log/cockpit-webhooks." ;;
         network)
             delete_from_account cockpit-network || return 1
             delete_from_account tailscale || return 1
@@ -565,6 +609,7 @@ run_all() {
             storage-console) step=do_storage_console ;;
             cloud-sync) step=do_cloud_sync ;;
             settings) step=do_settings ;;
+            webhooks) step=do_webhooks ;;
             scheduled-tasks) step=do_scheduled_tasks ;;
             network) step=do_network ;;
         esac

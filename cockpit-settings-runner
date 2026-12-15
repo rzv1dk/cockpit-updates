@@ -30,7 +30,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -541,7 +541,7 @@ def read_log(ident):
     if not RUN_ID.fullmatch(ident):
         raise RuntimeError("Invalid log ID.")
     p = LOGS / (ident + ".log")
-    for other in (NETWORK_LOGS, SCHEDULED_TASKS_LOGS):
+    for other in (NETWORK_LOGS, SCHEDULED_TASKS_LOGS, WEBHOOKS_LOGS):
         if not p.exists() and not p.is_symlink():
             p = other / (ident + ".log")
     if p.is_symlink() or not p.is_file():
@@ -890,7 +890,8 @@ COCKPIT_CORE = {"cockpit", "cockpit-bridge", "cockpit-ws", "cockpit-system"}
 COLLECTION = {"storage-console": "storage-console", "cloud-sync": "cloud-sync", "cockpit-settings": "settings",
               "cockpit-system": "settings",
               "disk-usage": "media-manager", "cockpit-plugins": "media-manager",
-              "cockpit-network": "network", "tailscale": "network", "cockpit-scheduled-tasks": "scheduled-tasks"}
+              "cockpit-network": "network", "tailscale": "network", "cockpit-scheduled-tasks": "scheduled-tasks",
+              "cockpit-webhooks": "webhooks"}
 PAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 OVERRIDES = Path("/etc/cockpit")
 OVERRIDE_BACKUPS = STATE / "page-overrides"
@@ -1208,6 +1209,8 @@ def migrate():
 # ---------- Scheduled tasks and webhooks are in their own plugin, Scheduled Tasks ----------
 SCHEDULED_TASKS_RUNNER = "/usr/local/sbin/cockpit-scheduled-tasks-runner"
 SCHEDULED_TASKS_LOGS = Path("/var/log/cockpit-scheduled-tasks")  # its change records, shown in Logs too
+WEBHOOKS_RUNNER = "/usr/local/sbin/cockpit-webhooks-runner"  # webhooks are in their own plugin, Webhooks
+WEBHOOKS_LOGS = Path("/var/log/cockpit-webhooks")
 
 
 def tool(argv, text=None, timeout=30):
@@ -1234,7 +1237,8 @@ def server_timezone():
 
 def hook_calls():
     """Recent webhook calls, kept by Scheduled Tasks (or by Settings before it moved there)."""
-    for path in (Path("/var/lib/cockpit-scheduled-tasks/webhook-calls.json"), STATE / "webhook-calls.json"):
+    for path in (Path("/var/lib/cockpit-webhooks/webhook-calls.json"), Path("/var/lib/cockpit-scheduled-tasks/webhook-calls.json"),
+                 STATE / "webhook-calls.json"):
         try:
             data = json.loads(path.read_text())
             if isinstance(data, dict):
@@ -1248,7 +1252,7 @@ def hook_calls():
 
 LOG_SOURCES = ("changes", "system", "firewall", "signins", "packages", "tasks")
 LOG_LEVELS = {"error": 3, "warning": 4, "info": 6}
-TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-settings-*", "cockpit-scheduled-tasks-*", "cloud-sync*")
+TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-settings-*", "cockpit-scheduled-tasks-*", "cockpit-webhooks*", "cloud-sync*")
 
 
 def journal_json(args, limit):
@@ -1321,7 +1325,7 @@ def logs_feed(hours, level):
     keep = lambda entry: LOG_LEVELS[entry["level"]] <= LOG_LEVELS[level]
     entries = []
     # Changes made in Settings and in Network
-    records = sorted([*LOGS.glob("*.json"), *NETWORK_LOGS.glob("*.json"), *SCHEDULED_TASKS_LOGS.glob("*.json")],
+    records = sorted([*LOGS.glob("*.json"), *NETWORK_LOGS.glob("*.json"), *SCHEDULED_TASKS_LOGS.glob("*.json"), *WEBHOOKS_LOGS.glob("*.json")],
                      key=lambda p: p.name, reverse=True)[:600]
     for p in records:
         if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
@@ -1335,7 +1339,7 @@ def logs_feed(hours, level):
             break
         status = record.get("status")
         entries.append({"at": at, "source": "changes", "level": "error" if status in ("failed", "interrupted") else "info",
-                        "title": {NETWORK_LOGS: "Network · ", SCHEDULED_TASKS_LOGS: "Scheduled Tasks · "}.get(p.parent, "") + record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
+                        "title": {NETWORK_LOGS: "Network · ", SCHEDULED_TASKS_LOGS: "Scheduled Tasks · ", WEBHOOKS_LOGS: "Webhooks · "}.get(p.parent, "") + record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
                                                                                          record.get("error", "")])),
                         "ref": {k: record.get(k) for k in ("id", "action", "status", "started", "finished", "user", "error")}})
     if has_systemd():
@@ -1431,11 +1435,12 @@ def main(args):
     elif len(args) == 3 and args[0] == "logs-feed" and args[1].isdigit():
         print(json.dumps(logs_feed(int(args[1]), args[2])))
     elif args in (["webhook-serve"], ["task-watch"]):
-        # The webhook listener and the failure alerts check now run Scheduled Tasks' helper. Until it is installed
-        # and has moved them over, units left from before still call this one: hand over to it if it's there.
-        if os.access(SCHEDULED_TASKS_RUNNER, os.X_OK):
-            os.execv(SCHEDULED_TASKS_RUNNER, [SCHEDULED_TASKS_RUNNER, *args])
-        raise RuntimeError("Scheduled tasks and webhooks have moved to the Scheduled Tasks plugin. Install it from Settings > Plugins.")
+        # The webhook listener now runs Webhooks' helper, and the failure alerts check Scheduled Tasks'. Until they are
+        # installed and have moved them over, units left from before still call this one: hand over if they're there.
+        target = WEBHOOKS_RUNNER if args == ["webhook-serve"] else SCHEDULED_TASKS_RUNNER
+        if os.access(target, os.X_OK):
+            os.execv(target, [target, *args])
+        raise RuntimeError("Scheduled tasks and webhooks have moved to the Scheduled Tasks and Webhooks plugins. Install them from Settings > Plugins.")
     elif args == ["migrate"]:
         print(json.dumps(migrate()))
     elif args == ["clear"]:

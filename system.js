@@ -70,6 +70,8 @@ const SYS = (() => {
           versionFile: "payload/VERSION", installer: "media-manager" },
         { id: "cockpit-scheduled-tasks", name: "Scheduled Tasks", repo: "rzv1dk/cockpit-scheduled-tasks", open: "/cockpit-scheduled-tasks",
           versionFile: "VERSION", installer: "scheduled-tasks" },
+        { id: "cockpit-webhooks", name: "Webhooks", repo: "rzv1dk/cockpit-webhooks", open: "/cockpit-webhooks",
+          versionFile: "VERSION", installer: "webhooks" },
         { id: "cockpit-network", name: "Network", repo: "rzv1dk/cockpit-network", open: "/cockpit-network/status",
           versionFile: "VERSION", installer: "network" },
     ];
