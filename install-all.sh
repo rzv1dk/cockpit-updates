@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update the Cockpit plugins from their latest GitHub releases:
-# Media Manager, Storage Console, Cloud Sync, Settings and Network Console (with Tailscale). Running it again updates
+# Media Manager, Storage Console, Cloud Sync, Settings and Network (with Tailscale). Running it again updates
 # whatever is out of date; settings, jobs, media and logs are never touched.
 #
 #   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user NAME
@@ -58,7 +58,7 @@ if [ -n "$remove" ]; then
     [ -z "$only$skip" ] || die "--remove can't be combined with --only or --skip"
     only=$remove
 fi
-# Settings was called System, and Network Console was Tailscale, before they were renamed; accept the old names.
+# Settings was called System, and Network was Tailscale, before they were renamed; accept the old names.
 renamed() { printf '%s' "$1" | tr ',' '\n' | sed 's/^system$/settings/; s/^tailscale$/network/' | tr '\n' ',' | sed 's/,$//'; }
 only=$(renamed "$only") skip=$(renamed "$skip")
 for name in $(printf '%s' "$only,$skip" | tr ',' ' '); do
@@ -188,7 +188,7 @@ do_network() {
     finish_network "$TMP/cockpit-network/x/cockpit-network"
 }
 
-# Network Console grew out of the Tailscale plugin: it replaces that page and installs its root helper.
+# Network grew out of the Tailscale plugin: it replaces that page and installs its root helper.
 finish_network() {
     stage=$1
     [ -f "$stage/cockpit-network-runner" ] || { say "  cockpit-network-runner is missing"; return 1; }

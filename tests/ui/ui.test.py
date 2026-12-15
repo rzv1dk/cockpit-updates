@@ -321,10 +321,10 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.savedListener", timeout=10000)
         listener = page.evaluate("window.savedListener")
         assert sorted(listener.pop("binds")) == ["addr:192.0.2.10", "iface:tailscale0"] and listener == {"enabled": True, "port": 9091, "tls": True}, listener
-        # The firewall is in Network Console now: an old link explains that and opens it.
+        # The firewall is in Network now: an old link explains that and opens it.
         assert page.locator(".sidebar a[href='#/firewall']").count() == 0
         page.goto(f"{base}?n=70#/firewall")
-        page.click("button:text-is('Open Network Console')")
+        page.click("button:text-is('Open Network')")
         assert page.evaluate("window.jumped") == "/cockpit-network/firewall"
         page.goto(f"{base}?n=71#/settings")
         page.click("button:text-is('Open Port forwarding')")

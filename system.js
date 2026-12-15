@@ -98,7 +98,7 @@ const SYS = (() => {
           versionFile: "VERSION", installer: "settings" },
         { id: "disk-usage", name: "Media Manager", repo: "rzv1dk/cockpit-media-manager", open: "/disk-usage/settings",
           versionFile: "payload/VERSION", installer: "media-manager" },
-        { id: "cockpit-network", name: "Network Console", repo: "rzv1dk/cockpit-network", open: "/cockpit-network/status",
+        { id: "cockpit-network", name: "Network", repo: "rzv1dk/cockpit-network", open: "/cockpit-network/status",
           versionFile: "VERSION", installer: "network" },
     ];
     const INSTALL_ALL = "/usr/local/sbin/cockpit-plugins-update";

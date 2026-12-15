@@ -27,7 +27,7 @@ from pathlib import Path
 
 STATE = Path("/var/lib/cockpit-settings")
 LOGS = Path("/var/log/cockpit-settings")
-NETWORK_LOGS = Path("/var/log/cockpit-network")  # Network Console's change records, shown in Logs too
+NETWORK_LOGS = Path("/var/log/cockpit-network")  # Network's change records, shown in Logs too
 RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
@@ -2508,7 +2508,7 @@ def firewall_note(port):
     if shutil.which("ufw"):
         status = tool(["ufw", "status"], timeout=10).stdout
         if status.startswith("Status: active") and not re.search(rf"^{port}(/tcp)?\s+ALLOW", status, re.M):
-            return f"The firewall is on and doesn't allow port {port}. Add an inbound rule for TCP port {port} on Network Console's Firewall page."
+            return f"The firewall is on and doesn't allow port {port}. Add an inbound rule for TCP port {port} on Network's Firewall page."
     return ""
 
 
@@ -2932,7 +2932,7 @@ def logs_feed(hours, level):
     since_arg = f"--since=@{since}"
     keep = lambda entry: LOG_LEVELS[entry["level"]] <= LOG_LEVELS[level]
     entries = []
-    # Changes made in Settings and in Network Console
+    # Changes made in Settings and in Network
     records = sorted([*LOGS.glob("*.json"), *NETWORK_LOGS.glob("*.json")], key=lambda p: p.name, reverse=True)[:600]
     for p in records:
         if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
@@ -2946,7 +2946,7 @@ def logs_feed(hours, level):
             break
         status = record.get("status")
         entries.append({"at": at, "source": "changes", "level": "error" if status in ("failed", "interrupted") else "info",
-                        "title": ("Network Console · " if p.parent == NETWORK_LOGS else "") + record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
+                        "title": ("Network · " if p.parent == NETWORK_LOGS else "") + record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
                                                                                          record.get("error", "")])),
                         "ref": {k: record.get(k) for k in ("id", "action", "status", "started", "finished", "user", "error")}})
     if has_systemd():

@@ -151,7 +151,7 @@ try:
         (old_copy / "VERSION").write_text("0.2.6\n")
         (old_copy / "manifest.json").write_text("{}")
         (data / "cockpit-system-backups").mkdir()
-        # Network Console replaces the Tailscale plugin.
+        # Network replaces the Tailscale plugin.
         (data / "tailscale").mkdir()
         (data / "tailscale/manifest.json").write_text("{}")
         subprocess.run(["chown", "-R", f"{USER}:{USER}", str(home / ".local")], check=True)

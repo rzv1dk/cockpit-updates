@@ -390,7 +390,7 @@ function schedulePage(d) {
             h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-settings entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
 }
 /* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
-const FEED_SOURCES = { all: "All sources", changes: "Changes in Settings and Network Console", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
+const FEED_SOURCES = { all: "All sources", changes: "Changes in Settings and Network", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
                        packages: "Packages", tasks: "Scheduled tasks and webhooks" };
 const SOURCE_BADGES = { changes: ["Change", "info"], system: ["System", ""], firewall: ["Firewall", "warn"], signins: ["Sign-in", ""],
                         packages: ["Packages", "ok"], tasks: ["Tasks", "info"] };
@@ -431,7 +431,7 @@ function logsPage(d) {
                     e.source === "tasks" && e.title.startsWith("Webhook") ? button("Open Webhooks", () => cockpit.location.go(["webhooks"])) : null,
                     e.source === "tasks" && e.title.startsWith("Task") ? button("Open Scheduled tasks", () => cockpit.location.go(["tasks"])) : null))) : null];
     };
-    return [title("Logs", "One timeline of this server: changes made in Settings and Network Console, the system journal, the firewall, sign-ins and sudo, package installs, and scheduled task and webhook runs."),
+    return [title("Logs", "One timeline of this server: changes made in Settings and Network, the system journal, the firewall, sign-ins and sudo, package installs, and scheduled task and webhook runs."),
         warnings(d),
         state.feedError ? banner("bad", state.feedError) : null,
         panel("Logs",
@@ -454,14 +454,14 @@ function logsPage(d) {
                 : h("p", { class: "empty" }, "Nothing matches. Try a longer time range, Everything, or another source."),
             list.length > shown.length ? h("div", { class: "toolbar" }, button(`Show more (${list.length - shown.length} left)`, () => { state.feedShown += 200; render() })) : null,
             feed?.truncated || feed?.capped?.length ? h("p", { class: "help" }, `Only the newest entries are loaded${feed.capped?.length ? ` (for ${feed.capped.map(c => FEED_SOURCES[c]).join(", ")})` : ""}; choose a shorter time range or the Errors level to see older ones.`) : null,
-            h("p", { class: "help" }, `Times are in the server's time zone${feed?.timezone ? `, ${feed.timezone}` : ""}. Click an entry for the full text. Changes made in Settings and Network Console are always listed; the level applies to the other sources. The firewall's entries need logging on (Network Console → Firewall → Settings).`)),
+            h("p", { class: "help" }, `Times are in the server's time zone${feed?.timezone ? `, ${feed.timezone}` : ""}. Click an entry for the full text. Changes made in Settings and Network are always listed; the level applies to the other sources. The firewall's entries need logging on (Network → Firewall → Settings).`)),
         panel("Settings' own logs",
             h("p", { class: "help" }, "Settings keeps a log file for each change it makes (shown under Changes in Settings). Clearing deletes those files and the history, not the system's logs. It is refused during a running operation. Logs are restricted to administrators and may contain repository URLs or other sensitive system details."),
             h("div", { class: "toolbar" }, button("Clear Settings' logs", clearLogs, { disabled: d.version !== VERSION || !!d.running || state.busy })))];
 }
 function webAccessPanel() {
     return panel("Cockpit web access",
-        h("p", {}, "Using Cockpit on the standard web ports (80 and 443, without :9090) is now two Port forwarding rules in Network Console. Installing Network Console moves an existing redirect over."),
+        h("p", {}, "Using Cockpit on the standard web ports (80 and 443, without :9090) is now two Port forwarding rules in Network. Installing Network moves an existing redirect over."),
         h("div", { class: "toolbar" }, button("Open Port forwarding", () => openNetwork("forwarding"))));
 }
 
@@ -1081,14 +1081,14 @@ function hookEditor(x) {
     });
 }
 
-/* ---------- The firewall, port forwarding and proxies are in Network Console ---------- */
+/* ---------- The firewall, port forwarding and proxies are in Network ---------- */
 const NETWORK = "/cockpit-network";
 const openNetwork = page => cockpit.jump(`${NETWORK}/${page}`);
 function firewallMovedPage() {
     return [title("Firewall", "The firewall has moved."),
-        panel("The firewall is in Network Console",
-            h("p", {}, "Firewall rules, port forwarding, proxies, network status and Tailscale are together in Network Console. Installing it moves the rules from here over unchanged."),
-            h("div", { class: "toolbar" }, button("Open Network Console", () => openNetwork("firewall"), { kind: "primary" }),
+        panel("The firewall is in Network",
+            h("p", {}, "Firewall rules, port forwarding, proxies, network status and Tailscale are together in Network. Installing it moves the rules from here over unchanged."),
+            h("div", { class: "toolbar" }, button("Open Network", () => openNetwork("firewall"), { kind: "primary" }),
                 button("Install from Plugins", () => cockpit.location.go(["plugins"]))))];
 }
 
