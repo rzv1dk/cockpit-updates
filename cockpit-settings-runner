@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -3582,6 +3582,163 @@ def nsg_change(request):
     return {"changed": summary, "applied": applied}
 
 
+# --- Logs: one timeline from Settings' own changes, the system journal, the firewall, sign-ins, packages and tasks ---
+
+LOG_SOURCES = ("changes", "system", "firewall", "signins", "packages", "tasks")
+LOG_LEVELS = {"error": 3, "warning": 4, "info": 6}
+TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-settings-*", "cloud-sync*")
+
+
+def journal_json(args, limit):
+    done = tool(["journalctl", "--no-pager", "-o", "json", "-n", str(limit),
+                 "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_COMM,UNIT,JOB_RESULT,_TRANSPORT,SYSLOG_FACILITY",
+                 *args], timeout=60)
+    for line in done.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        message = e.get("MESSAGE") or ""
+        if isinstance(message, list):
+            message = bytes(b for b in message if isinstance(b, int)).decode("utf-8", "replace")
+        e["MESSAGE"] = message
+        e["at"] = int(int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6)
+        yield e
+
+
+def journal_level(e):
+    try:
+        p = int(e.get("PRIORITY", 6))
+    except (TypeError, ValueError):
+        p = 6
+    return "error" if p <= 3 else "warning" if p == 4 else "info"
+
+
+def apt_history(since):
+    texts = []
+    for path in (Path("/var/log/apt/history.log.1.gz"), Path("/var/log/apt/history.log.1"), Path("/var/log/apt/history.log")):
+        try:
+            if path.suffix == ".gz":
+                import gzip
+                texts.append(gzip.open(path, "rt", errors="replace").read(8 * 1024 * 1024))
+            else:
+                texts.append(path.read_text(errors="replace")[-8 * 1024 * 1024:])
+        except OSError:
+            pass
+    entries = []
+    for block in "\n".join(texts).split("\n\n"):
+        fields = dict(re.findall(r"^([A-Za-z-]+): (.*)$", block, re.M))
+        start = fields.get("Start-Date")
+        if not start:
+            continue
+        try:
+            at = int(datetime.datetime.strptime(re.sub(r"\s+", " ", start.strip()), "%Y-%m-%d %H:%M:%S").timestamp())
+        except ValueError:
+            continue
+        if at < since:
+            continue
+        changes = []
+        for kind in ("Install", "Upgrade", "Remove", "Purge", "Downgrade", "Reinstall"):
+            if fields.get(kind):
+                names = [p.split(":")[0] for p in re.findall(r"([^\s,(]+)\s*\([^)]*\)", fields[kind])]
+                done_word = {"Install": "Installed", "Upgrade": "Upgraded", "Remove": "Removed", "Purge": "Purged",
+                             "Downgrade": "Downgraded", "Reinstall": "Reinstalled"}[kind]
+                changes.append(f"{done_word} {len(names)}: {', '.join(names[:12])}{' …' if len(names) > 12 else ''}")
+        command = fields.get("Commandline", "apt")
+        entries.append({"at": at, "source": "packages", "level": "error" if fields.get("Error") else "info",
+                        "title": command[:200], "message": "\n".join(changes + ([f"Error: {fields['Error']}"] if fields.get("Error") else [])
+                                                                    + ([f"Requested by {fields['Requested-By']}"] if fields.get("Requested-By") else []))})
+    return entries
+
+
+def logs_feed(hours, level):
+    if hours not in (1, 6, 24, 168, 720) or level not in LOG_LEVELS:
+        raise RuntimeError("Invalid time range or level.")
+    since = int(time.time()) - hours * 3600
+    since_arg = f"--since=@{since}"
+    keep = lambda entry: LOG_LEVELS[entry["level"]] <= LOG_LEVELS[level]
+    entries = []
+    # Changes made in Settings
+    for p in sorted(LOGS.glob("*.json"), reverse=True)[:400]:
+        if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
+            continue
+        try:
+            record = json.loads(p.read_text())
+            at = int(datetime.datetime.fromisoformat(record["started"]).timestamp())
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if at < since:
+            break
+        status = record.get("status")
+        entries.append({"at": at, "source": "changes", "level": "error" if status in ("failed", "interrupted") else "info",
+                        "title": record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
+                                                                                         record.get("error", "")])),
+                        "ref": {k: record.get(k) for k in ("id", "action", "status", "started", "finished", "user", "error")}})
+    if has_systemd():
+        # The system journal (the firewall's kernel messages and task runs are shown under their own sources)
+        for e in journal_json([since_arg, "-p", str(LOG_LEVELS[level])], 600):
+            if "UFW " in e["MESSAGE"] or str(e.get("SYSLOG_FACILITY")) in ("4", "10"):
+                continue
+            unit = e.get("_SYSTEMD_UNIT") or e.get("UNIT") or ""
+            if any(re.fullmatch(g.replace("*", ".*"), unit) for g in TASK_UNIT_GLOBS):
+                continue
+            entries.append({"at": e["at"], "source": "system", "level": journal_level(e),
+                            "title": e.get("SYSLOG_IDENTIFIER") or e.get("_COMM") or unit or "system", "message": e["MESSAGE"][:2000],
+                            "unit": unit})
+        # Firewall (ufw's kernel log lines)
+        for e in journal_json(["-k", since_arg, "-g", "UFW (BLOCK|ALLOW|AUDIT|LIMIT)"], 500):
+            f = dict(re.findall(r"(\w+)=(\S*)", e["MESSAGE"]))
+            kind = (re.search(r"UFW (\w+)", e["MESSAGE"]) or [None, "EVENT"])[1]
+            entry = {"at": e["at"], "source": "firewall", "level": "warning" if kind in ("BLOCK", "LIMIT") else "info",
+                     "title": f"{kind.capitalize().replace('Block', 'Blocked').replace('Allow', 'Allowed').replace('Limit', 'Limited')} "
+                              f"{f.get('PROTO', '').upper()} {f.get('SRC', '?')} → {f.get('DST', '?')}{':' + f['DPT'] if f.get('DPT') else ''}",
+                     "message": " ".join(f"{k}={v}" for k, v in f.items() if k in ("IN", "OUT", "SRC", "DST", "PROTO", "SPT", "DPT", "LEN", "TTL")),
+                     "from": f.get("SRC", ""), "port": f.get("DPT", ""), "proto": f.get("PROTO", "").lower()}
+            if keep(entry):
+                entries.append(entry)
+        # Sign-ins and sudo (the auth log)
+        for e in journal_json([since_arg, "SYSLOG_FACILITY=4", "+", "SYSLOG_FACILITY=10"], 500):
+            message = e["MESSAGE"]
+            bad = re.search(r"Failed password|Invalid user|authentication failure|FAILED|incorrect password|Connection closed by authenticating", message)
+            if not bad and not re.search(r"Accepted|session opened|COMMAND=|New session|logged in|Started session", message):
+                continue
+            entry = {"at": e["at"], "source": "signins", "level": "warning" if bad else "info",
+                     "title": e.get("SYSLOG_IDENTIFIER") or e.get("_COMM") or "auth", "message": message[:1000]}
+            if keep(entry):
+                entries.append(entry)
+        # Scheduled tasks and webhooks: how each run ended
+        task_args = [arg for g in TASK_UNIT_GLOBS for arg in ("-u", g)]
+        for e in journal_json([since_arg, *task_args], 800):
+            unit = e.get("UNIT") or ""
+            message = e["MESSAGE"]
+            if not unit or not (e.get("JOB_RESULT") or "Failed with result" in message or "Deactivated successfully" in message):
+                continue
+            failed = e.get("JOB_RESULT") == "failed" or "Failed with result" in message
+            if e.get("JOB_RESULT") == "done" and not message.startswith("Finished"):
+                continue
+            kind = "Webhook" if unit.startswith("cockpit-hook-") else "Task"
+            name = re.sub(r"^cockpit-(task|hook)-|\.service$", "", unit)
+            entry = {"at": e["at"], "source": "tasks", "level": "error" if failed else "info",
+                     "title": f"{kind} {name} {'failed' if failed else 'finished'}", "message": message[:500], "unit": unit}
+            if keep(entry) and not (not failed and "Deactivated successfully" in message):
+                entries.append(entry)
+    for name, calls in hook_calls().items():
+        if not name.endswith(":log"):
+            continue
+        for call in calls:
+            if call.get("at", 0) >= since:
+                entry = {"at": call["at"], "source": "tasks", "level": "info" if call.get("code") in (202, 409) else "warning",
+                         "title": f"Webhook {name[:-4]} called", "message": f"From {call.get('from')}, answered {call.get('code')}"}
+                if keep(entry):
+                    entries.append(entry)
+    entries += [e for e in apt_history(since) if keep(e)]
+    entries.sort(key=lambda e: e["at"], reverse=True)
+    counts = {s: sum(1 for e in entries if e["source"] == s) for s in LOG_SOURCES}
+    capped = [s for s, cap in (("system", 600), ("signins", 500), ("firewall", 500)) if counts[s] >= cap * 0.98]
+    return {"entries": entries[:1500], "counts": counts, "truncated": len(entries) > 1500, "capped": capped, "since": since,
+            "timezone": server_timezone(), "hours": hours, "level": level}
+
+
 def main(args):
     if args in (["extract"], ["configuration"]):
         print(json.dumps(generate_extract(detailed=args == ["configuration"])))
@@ -3611,6 +3768,8 @@ def main(args):
         print(json.dumps(list_tasks()))
     elif len(args) == 3 and args[0] == "task-output":
         print(json.dumps(task_output(args[1], args[2])))
+    elif len(args) == 3 and args[0] == "logs-feed" and args[1].isdigit():
+        print(json.dumps(logs_feed(int(args[1]), args[2])))
     elif args == ["firewall"]:
         print(json.dumps(firewall_status()))
     elif args == ["firewall-disable"]:

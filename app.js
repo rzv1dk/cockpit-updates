@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.4.1";
+const VERSION = "0.5.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -62,6 +62,7 @@ const state = {
     otherRepos: null, otherLatest: {}, otherDraft: "", otherStatus: "",
     extractBusy: false, extractDownloading: false, extractResult: null, extractError: "",
     webRedirect: null, webRedirectError: "", webRedirectBusy: false,
+    feed: null, feedError: "", feedBusy: false, feedSource: "all", feedLevel: "warning", feedHours: 24, feedSearch: "", feedOpen: "", feedShown: 200,
     fw: null, fwError: "", fwBusy: false, fwDirection: "inbound", fwSearch: "", fwWorking: false,
     hooks: null, hooksError: "", hooksBusy: false, hookOutput: null, hookWorking: "",
     tasks: null, tasksError: "", tasksBusy: false, taskFilter: "all", taskSearch: "", taskOutput: null, taskWorking: "",
@@ -187,6 +188,7 @@ function clearLogs() {
             const r = await SYS.clear();
             toast(`Removed ${r.removed} log and history files.`);
             await refresh();
+            if (state.page === "logs") await loadFeed();
         });
 }
 async function generateExtract() {
@@ -389,16 +391,75 @@ function schedulePage(d) {
                 d.schedule.enabled ? button("Disable schedule", scheduleDisable, { disabled: d.version !== VERSION || state.busy }) : null),
             h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-settings entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
 }
+/* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
+const FEED_SOURCES = { all: "All sources", changes: "Changes in Settings", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
+                       packages: "Packages", tasks: "Scheduled tasks and webhooks" };
+const SOURCE_BADGES = { changes: ["Settings", "info"], system: ["System", ""], firewall: ["Firewall", "warn"], signins: ["Sign-in", ""],
+                        packages: ["Packages", "ok"], tasks: ["Tasks", "info"] };
+const LEVEL_BADGES = { error: ["Error", "bad"], warning: ["Warning", "warn"], info: ["Info", ""] };
+async function loadFeed() {
+    if (state.feedBusy) return;
+    state.feedBusy = true; render();
+    try { state.feed = await SYS.logsFeed(state.feedHours, state.feedLevel); state.feedError = ""; state.feedShown = 200 }
+    catch (e) { state.feedError = e.message }
+    finally { state.feedBusy = false; render() }
+}
+function feedMatches(e) {
+    if (state.feedSource !== "all" && e.source !== state.feedSource) return false;
+    const q = state.feedSearch.trim().toLowerCase();
+    return !q || `${e.title} ${e.message} ${e.unit || ""}`.toLowerCase().includes(q);
+}
 function logsPage(d) {
-    return [title("Logs", "Review package and preflight output."), warnings(d),
-        panel("Operation history", button("Clear logs", clearLogs, { disabled: d.version !== VERSION || !!d.running || state.busy }),
-            h("p", { class: "help" }, "Clearing deletes this plugin's completed log files and history only. It is refused during a running operation. Logs are restricted to administrators and may contain repository URLs or other sensitive system details."),
-            d.history.length ? h("table", { class: "grid" }, h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Action"), h("th", {}, "Result"), h("th", {}))),
-                h("tbody", {}, d.history.map(r => h("tr", {},
-                    h("td", {}, r.started ? new Date(r.started).toLocaleString() : r.id),
-                    h("td", {}, r.action, r.user ? h("div", { class: "sub" }, `by ${r.user}`) : null), h("td", {}, badge(r.status, r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "info"),
-                        r.error ? h("div", { class: "sub" }, r.error) : null),
-                    h("td", {}, r.status === "skipped" ? null : button("View", () => showLog(r))))))) : h("div", { class: "empty" }, "No operation logs yet."))];
+    const feed = state.feed;
+    const select = (label, value, options, set) => h("select", { "aria-label": label, onchange: ev => set(ev.target.value) },
+        options.map(([v, t]) => h("option", { value: v, selected: String(v) === String(value) }, t)));
+    const counts = feed?.counts || {};
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    const list = feed ? feed.entries.filter(feedMatches) : [];
+    const shown = list.slice(0, state.feedShown);
+    const row = (e, i) => {
+        const key = `${e.at}:${i}`;
+        const open = state.feedOpen === key;
+        return [h("tr", { class: `feed-row ${open ? "open" : ""}`, onclick: () => { state.feedOpen = open ? "" : key; render() } },
+            h("td", {}, whenText(e.at)),
+            h("td", {}, badge(...SOURCE_BADGES[e.source])),
+            h("td", {}, badge(...LEVEL_BADGES[e.level])),
+            h("td", {}, h("div", { class: "name" }, e.title), e.message ? h("div", { class: "sub feed-msg" }, e.message.split("\n")[0]) : null)),
+            open ? h("tr", { class: "feed-detail" }, h("td", { colspan: 4 },
+                h("pre", { class: "install-log" }, [e.title, e.message, e.unit ? `Unit: ${e.unit}` : ""].filter(Boolean).join("\n")),
+                h("div", { class: "toolbar" },
+                    e.ref && e.ref.status !== "skipped" ? button("View the full log", () => showLog(e.ref)) : null,
+                    e.source === "firewall" && e.port ? button("Open Firewall", () => cockpit.location.go(["firewall"])) : null,
+                    e.source === "tasks" && e.title.startsWith("Webhook") ? button("Open Webhooks", () => cockpit.location.go(["webhooks"])) : null,
+                    e.source === "tasks" && e.title.startsWith("Task") ? button("Open Scheduled tasks", () => cockpit.location.go(["tasks"])) : null))) : null];
+    };
+    return [title("Logs", "One timeline of this server: changes made in Settings, the system journal, the firewall, sign-ins and sudo, package installs, and scheduled task and webhook runs."),
+        warnings(d),
+        state.feedError ? banner("bad", state.feedError) : null,
+        panel("Logs",
+            h("div", { class: "toolbar fw-toolbar feed-toolbar" },
+                select("Source", state.feedSource, Object.entries(FEED_SOURCES).map(([k, l]) => [k, `${l} (${k === "all" ? total : counts[k] ?? 0})`]),
+                    v => { state.feedSource = v; state.feedShown = 200; render() }),
+                select("Level", state.feedLevel, [["error", "Errors"], ["warning", "Warnings and errors"], ["info", "Everything"]],
+                    v => { state.feedLevel = v; void loadFeed() }),
+                select("Time", state.feedHours, [[1, "Last hour"], [6, "Last 6 hours"], [24, "Last 24 hours"], [168, "Last 7 days"], [720, "Last 30 days"]],
+                    v => { state.feedHours = Number(v); void loadFeed() }),
+                h("input", { type: "search", placeholder: "Search", value: state.feedSearch, "aria-label": "Search logs",
+                    oninput: ev => { state.feedSearch = ev.target.value; state.feedShown = 200; render(); const i = document.querySelector("input[aria-label='Search logs']"); i?.focus(); i?.setSelectionRange(i.value.length, i.value.length) } }),
+                h("span", { class: "spacer" }),
+                button(state.feedBusy ? "Loading…" : "Refresh", () => void loadFeed(), { disabled: state.feedBusy })),
+            !feed ? h("p", {}, state.feedBusy ? "Loading logs…" : "")
+                : list.length ? h("table", { class: "grid feed-table" },
+                    h("colgroup", {}, h("col", { class: "c-time" }), h("col", { class: "c-src" }), h("col", { class: "c-lvl" }), h("col")),
+                    h("thead", {}, h("tr", {}, ["Time", "Source", "Level", "Event"].map(t => h("th", {}, t)))),
+                    h("tbody", {}, shown.map(row)))
+                : h("p", { class: "empty" }, "Nothing matches. Try a longer time range, Everything, or another source."),
+            list.length > shown.length ? h("div", { class: "toolbar" }, button(`Show more (${list.length - shown.length} left)`, () => { state.feedShown += 200; render() })) : null,
+            feed?.truncated || feed?.capped?.length ? h("p", { class: "help" }, `Only the newest entries are loaded${feed.capped?.length ? ` (for ${feed.capped.map(c => FEED_SOURCES[c]).join(", ")})` : ""}; choose a shorter time range or the Errors level to see older ones.`) : null,
+            h("p", { class: "help" }, `Times are in the server's time zone${feed?.timezone ? `, ${feed.timezone}` : ""}. Click an entry for the full text. Changes made in Settings are always listed; the level applies to the other sources. The firewall's entries need logging on (Firewall → Settings).`)),
+        panel("Settings' own logs",
+            h("p", { class: "help" }, "Settings keeps a log file for each change it makes (shown under Changes in Settings). Clearing deletes those files and the history, not the system's logs. It is refused during a running operation. Logs are restricted to administrators and may contain repository URLs or other sensitive system details."),
+            h("div", { class: "toolbar" }, button("Clear Settings' logs", clearLogs, { disabled: d.version !== VERSION || !!d.running || state.busy })))];
 }
 async function loadWebRedirect(action = "status") {
     if (state.webRedirectBusy) {
@@ -1748,7 +1809,7 @@ function pluginsPage() {
 
 const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, tasks: tasksPage, webhooks: webhooksPage, firewall: firewallPage, plugins: pluginsPage, settings: settingsPage };
 /* Overview stands alone at the top, as in Storage Console and Cloud Sync. */
-const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule", "logs"]], ["System", ["tasks", "webhooks", "firewall", "plugins", "settings"]]];
+const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule"]], ["System", ["logs", "tasks", "webhooks", "firewall", "plugins", "settings"]]];
 const labels = { overview: "Overview", updates: "Package Updates", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", tasks: "Scheduled tasks", webhooks: "Webhooks", firewall: "Firewall", plugins: "Plugins", settings: "Settings" };
 function render() {
     const root = document.getElementById("app");
@@ -1785,6 +1846,7 @@ function route() {
     if ((state.page === "tasks" || state.page === "overview") && state.admin === true) void loadTasks();
     if (state.page === "webhooks" && state.admin === true) void loadHooks();
     if (state.page === "firewall" && state.admin === true) void loadFirewall();
+    if (state.page === "logs" && state.admin === true) void loadFeed();
 }
 function watchSuperuser() {
     try {
@@ -1798,6 +1860,7 @@ function watchSuperuser() {
                 if (state.page === "tasks" || state.page === "overview") state.admin === true ? void loadTasks() : (state.tasks = null);
                 if (state.page === "webhooks") state.admin === true ? void loadHooks() : (state.hooks = null);
                 if (state.page === "firewall") state.admin === true ? void loadFirewall() : (state.fw = null);
+                if (state.page === "logs") state.admin === true ? void loadFeed() : (state.feed = null);
             }
         };
         proxy.wait(update); proxy.addEventListener("changed", update);

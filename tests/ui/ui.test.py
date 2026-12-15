@@ -98,6 +98,16 @@ const FW = {installed: true, canInstall: true, firewalld: false, active: true, c
             {port: 8096, proto: "tcp", process: "EmbyServer", addresses: ["all"], allowed: null},
             {port: 9090, proto: "tcp", process: "systemd", addresses: ["all"], allowed: "some"}],
     blocked: [{at: NOW - 120, from: "203.0.113.50", to: "192.0.2.10", proto: "tcp", port: "3389", iface: "eth0"}]};
+const FEED = {timezone: "Australia/Adelaide", hours: 24, level: "warning", truncated: false, since: NOW - 86400,
+    counts: {changes: 1, system: 1, firewall: 1, signins: 1, packages: 1, tasks: 1},
+    entries: [
+        {at: NOW - 60, source: "firewall", level: "warning", title: "Blocked TCP 203.0.113.50 → 192.0.2.10:3389", message: "IN=eth0 SRC=203.0.113.50 DST=192.0.2.10 PROTO=TCP DPT=3389", port: "3389"},
+        {at: NOW - 120, source: "signins", level: "warning", title: "sshd", message: "Failed password for invalid user admin from 203.0.113.9 port 51515 ssh2"},
+        {at: NOW - 300, source: "changes", level: "info", title: "Firewall: added inbound rule 140 Allow-EmbyServer-8096", message: "ok · by admin",
+         ref: {id: "20261215T010000Z-abcdef12", action: "Firewall: added inbound rule 140 Allow-EmbyServer-8096", status: "ok", started: "2026-12-15T01:00:00+00:00"}},
+        {at: NOW - 600, source: "tasks", level: "error", title: "Task nightly-report failed", message: "cockpit-task-nightly-report.service: Failed with result 'exit-code'.", unit: "cockpit-task-nightly-report.service"},
+        {at: NOW - 900, source: "system", level: "error", title: "mydaemon", message: "Something broke badly\nsecond line"},
+        {at: NOW - 3600, source: "packages", level: "info", title: "apt-get install -y sl", message: "Installed 3: libgpm2, sl, libncurses6"}]};
 const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 window.stubSpawn = (argv, input) => {
@@ -123,6 +133,7 @@ window.stubSpawn = (argv, input) => {
             return JSON.stringify({unit: "cockpit-task-nightly-report.service", runs: RUNS, run: chosen,
                 text: chosen === RUNS[0].id ? "2026-12-15 02:30:00  report done\n" : "2026-12-13 02:30:00  slow run\n2026-12-13 03:30:00  timed out\n"});
         }
+        if (command === "logs-feed") { window.feedArgs = argv.slice(runner + 2); return JSON.stringify(FEED); }
         if (command === "firewall") return JSON.stringify(FW);
         if (command === "firewall-rules") {
             const request = JSON.parse(input || "{}");
@@ -404,6 +415,28 @@ with tempfile.TemporaryDirectory() as folder:
         loaded = page.evaluate("window.fwRequests[4]")
         assert loaded["op"] == "load" and loaded["mode"] == "merge" and [r["name"] for r in loaded["rules"]] == ["AllowHTTPS", "AllowVnet"]
         assert loaded["rules"][1]["source"] == {"kind": "tag", "tag": "LocalNetwork"} and loaded["rules"][1]["destinationPorts"] == "80,8000-8100"
+        # Logs: one timeline from every source, with filters and details.
+        page.goto(f"{base}?n=80#/logs")
+        page.wait_for_selector(".feed-table tr:has-text('Failed password')", timeout=10000)
+        assert page.locator(".feed-table tbody tr.feed-row").count() == 6
+        assert page.evaluate("window.feedArgs") == ["24", "warning"]
+        tops = page.locator(".feed-toolbar > :not(.spacer)").evaluate_all("els => els.map(e => Math.round(e.getBoundingClientRect().top))")
+        assert max(tops) - min(tops) < 8, f"the logs toolbar is one row: {tops}"
+        page.select_option("select[aria-label='Source']", "firewall")
+        assert page.locator(".feed-table tbody tr.feed-row").count() == 1
+        page.click(".feed-row:has-text('Blocked TCP')")
+        page.wait_for_selector(".feed-detail >> text=Open Firewall", timeout=10000)
+        page.select_option("select[aria-label='Source']", "all")
+        page.fill("input[aria-label='Search logs']", "broke")
+        assert page.locator(".feed-table tbody tr.feed-row").count() == 1
+        page.fill("input[aria-label='Search logs']", "")
+        shots(page, "logs", ready=".feed-table", reload=False)
+        page.select_option("select[aria-label='Level']", "info")
+        page.wait_for_function("window.feedArgs && window.feedArgs[1] === 'info'", timeout=10000)
+        page.select_option("select[aria-label='Time']", "168")
+        page.wait_for_function("window.feedArgs && window.feedArgs[0] === '168'", timeout=10000)
+        page.click(".feed-row:has-text('Allow-EmbyServer-8096')")
+        page.wait_for_selector(".feed-detail button:text-is('View the full log')", timeout=10000)
         # Overview: a Scheduled tasks summary with the failed task.
         page.goto(f"{base}?n=40#/overview")
         page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)

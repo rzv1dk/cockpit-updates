@@ -451,3 +451,14 @@ h3.minor { font-size: 13px; margin: 4px 0 8px; }
 .fw-toolbar input[type=search] { width: 200px; flex: 0 1 200px; min-width: 120px; }
 .nsg-form .seg { align-self: flex-start; }
 .fw-import-preview .ports-table { max-height: 260px; display: block; overflow: auto; }
+.feed-toolbar select { width: auto; max-width: 15rem; }
+.feed-table { table-layout: fixed; width: 100%; }
+.feed-table col.c-time { width: 10.5rem; }
+.feed-table col.c-src { width: 6.5rem; }
+.feed-table col.c-lvl { width: 6rem; }
+.feed-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed-table td > div { overflow: hidden; text-overflow: ellipsis; }
+.feed-row { cursor: pointer; }
+.feed-row:hover td, .feed-row.open td { background: var(--accent-soft); }
+.feed-detail td { white-space: normal; background: var(--panel-2); }
+.feed-detail pre { white-space: pre-wrap; word-break: break-word; max-height: 320px; margin: 0 0 8px; }

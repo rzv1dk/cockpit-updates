@@ -22,6 +22,10 @@ const SYS = (() => {
         if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
         return JSON.parse(await run([RUNNER, `task-${action}`, id, ...(run_ ? [run_] : [])]));
     }
+    async function logsFeed(hours, level) {
+        if (![1, 6, 24, 168, 720].includes(hours) || !["error", "warning", "info"].includes(level)) throw new Error("Invalid log filter.");
+        return JSON.parse(await run([RUNNER, "logs-feed", String(hours), level]));
+    }
     const firewall = async () => JSON.parse(await run([RUNNER, "firewall"]));
     const firewallRules = async request => JSON.parse(await runWith([RUNNER, "firewall-rules"], request));
     const firewallEnable = async request => JSON.parse(await runWith([RUNNER, "firewall-enable"], request));
@@ -196,5 +200,5 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
     }
     return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview, alertsSave, alertsTest, hooks, hookAction, hookSave, listenerSave, firewall, firewallRules, firewallEnable, firewallSettings, firewallDisable, firewallInstall };
+        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview, alertsSave, alertsTest, hooks, hookAction, hookSave, listenerSave, logsFeed, firewall, firewallRules, firewallEnable, firewallSettings, firewallDisable, firewallInstall };
 })();
