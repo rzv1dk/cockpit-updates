@@ -8,42 +8,12 @@ const SYS = (() => {
             p.then(resolve, e => reject(new Error((e && e.message) || String(e))));
         });
     }
-    /* A runner command that reads a JSON request on standard input. */
-    function runWith(argv, request) {
-        return new Promise((resolve, reject) => {
-            const p = cockpit.spawn(argv, { superuser: "require", err: "message" });
-            p.input(JSON.stringify(request));
-            p.then(resolve, e => reject(new Error((e && e.message) || String(e))));
-        });
-    }
-    const tasks = async () => JSON.parse(await run([RUNNER, "tasks"]));
-    async function taskAction(action, id, run_ = null) {
-        if (!["run", "output", "pause", "resume", "delete", "stop", "restore"].includes(action) || typeof id !== "string") throw new Error("Invalid task action.");
-        if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
-        return JSON.parse(await run([RUNNER, `task-${action}`, id, ...(run_ ? [run_] : [])]));
-    }
+    /* Scheduled Tasks' helper, for the Overview's summary (when that plugin is installed). */
+    const scheduledTasks = async () => JSON.parse(await run(["/usr/local/sbin/cockpit-scheduled-tasks-runner", "tasks"]));
     async function logsFeed(hours, level) {
         if (![1, 6, 24, 168, 720].includes(hours) || !["error", "warning", "info"].includes(level)) throw new Error("Invalid log filter.");
         return JSON.parse(await run([RUNNER, "logs-feed", String(hours), level]));
     }
-    const firewall = async () => JSON.parse(await run([RUNNER, "firewall"]));
-    const firewallRules = async request => JSON.parse(await runWith([RUNNER, "firewall-rules"], request));
-    const firewallEnable = async request => JSON.parse(await runWith([RUNNER, "firewall-enable"], request));
-    const firewallSettings = async request => JSON.parse(await runWith([RUNNER, "firewall-settings"], request));
-    const firewallDisable = async () => JSON.parse(await run([RUNNER, "firewall-disable"]));
-    const firewallInstall = async () => JSON.parse(await run([RUNNER, "firewall-install"]));
-    const hooks = async () => JSON.parse(await run([RUNNER, "hooks"]));
-    async function hookAction(action, name, run_ = null) {
-        if (!["run", "stop", "delete", "enable", "disable", "output"].includes(action) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) throw new Error("Invalid webhook action.");
-        if (run_ !== null && (action !== "output" || !/^[0-9a-f]{32}$/.test(run_))) throw new Error("Invalid run.");
-        return JSON.parse(await run([RUNNER, `hook-${action}`, name, ...(run_ ? [run_] : [])]));
-    }
-    const hookSave = async request => JSON.parse(await runWith([RUNNER, "hook-save"], request));
-    const listenerSave = async request => JSON.parse(await runWith([RUNNER, "listener-save"], request));
-    const alertsSave = async request => JSON.parse(await runWith([RUNNER, "task-alerts-save"], request));
-    const alertsTest = async () => JSON.parse(await run([RUNNER, "task-alerts-test"]));
-    const taskSave = async request => JSON.parse(await runWith([RUNNER, "task-save"], request));
-    const taskPreview = async request => JSON.parse(await runWith([RUNNER, "task-preview"], request));
     const status = async () => JSON.parse(await run([RUNNER, "status"]));
     const updates = async () => JSON.parse(await run([RUNNER, "updates"]));
     const releaseAvailability = async () => JSON.parse(await run([RUNNER, "release-availability"]));
@@ -98,6 +68,8 @@ const SYS = (() => {
           versionFile: "VERSION", installer: "settings" },
         { id: "disk-usage", name: "Media Manager", repo: "rzv1dk/cockpit-media-manager", open: "/disk-usage/settings",
           versionFile: "payload/VERSION", installer: "media-manager" },
+        { id: "cockpit-scheduled-tasks", name: "Scheduled Tasks", repo: "rzv1dk/cockpit-scheduled-tasks", open: "/cockpit-scheduled-tasks",
+          versionFile: "VERSION", installer: "scheduled-tasks" },
         { id: "cockpit-network", name: "Network", repo: "rzv1dk/cockpit-network", open: "/cockpit-network/status",
           versionFile: "VERSION", installer: "network" },
     ];
@@ -200,5 +172,5 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
     }
     return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect, tasks, taskAction, taskSave, taskPreview, alertsSave, alertsTest, hooks, hookAction, hookSave, listenerSave, logsFeed, firewall, firewallRules, firewallEnable, firewallSettings, firewallDisable, firewallInstall };
+        listExtracts, downloadUrl, schedule, start, webRedirect, scheduledTasks, logsFeed };
 })();

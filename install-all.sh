@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update the Cockpit plugins from their latest GitHub releases:
-# Media Manager, Storage Console, Cloud Sync, Settings and Network (with Tailscale). Running it again updates
+# Media Manager, Storage Console, Cloud Sync, Scheduled Tasks (with Webhooks), Network (with Tailscale) and Settings. Running it again updates
 # whatever is out of date; settings, jobs, media and logs are never touched.
 #
 #   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user NAME
@@ -8,7 +8,7 @@
 # --user NAME   the Cockpit account you sign in with (default: the sudo user). Cloud Sync
 #               and Settings are installed for this account; Media Manager's background
 #               services run as it.
-# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,settings,network
+# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,scheduled-tasks,network,settings
 #               (old names still work: system for settings, tailscale for network)
 # --skip LIST   all except these
 # --no-deps     don't install packages with apt (Cockpit, Python, ffmpeg and so on)
@@ -21,7 +21,7 @@
 set -eu
 
 OWNER="rzv1dk"
-ALL="media-manager storage-console cloud-sync settings network"
+ALL="media-manager storage-console cloud-sync scheduled-tasks network settings"
 user="${SUDO_USER:-}" only="" skip="" deps=1 remove=""
 # Test hooks only: read releases from a local folder and install under a prefix.
 RELEASES="${INSTALL_ALL_TEST_RELEASES:-}"
@@ -71,6 +71,20 @@ for name in $ALL; do
     selected="$selected $name"
 done
 [ -n "$selected" ] || die "nothing selected"
+# Settings 0.7 hands scheduled tasks and webhooks to the Scheduled Tasks plugin. When Settings is updated and they
+# are set up here, Scheduled Tasks comes too (first), so the webhook listener and failure alerts keep a helper.
+if [ -z "$remove" ]; then
+    case " $selected " in
+        *" settings "*)
+            case " $selected " in *" scheduled-tasks "*) ;; *)
+                for unit in cockpit-settings-webhooks.service cockpit-settings-task-watch.timer; do
+                    if [ -e "$ROOT/etc/systemd/system/$unit" ] || [ -d "$ROOT/etc/cockpit-settings/tasks" ] || [ -d "$ROOT/etc/cockpit-settings/webhooks" ]; then
+                        selected=$(printf '%s' "$selected" | sed 's/ settings/ scheduled-tasks settings/'); break
+                    fi
+                done ;;
+            esac ;;
+    esac
+fi
 
 if [ "$deps" = 1 ] && [ -z "$ROOT" ]; then
     missing=""
@@ -182,6 +196,31 @@ do_settings() {
     finish_settings "$TMP/cockpit-settings/x/cockpit-settings"
 }
 
+do_scheduled_tasks() {
+    tag=$1
+    per_user_archive cockpit-scheduled-tasks "$tag" "cockpit-scheduled-tasks-$tag.tar.gz" cockpit-scheduled-tasks || return
+    finish_scheduled_tasks "$TMP/cockpit-scheduled-tasks/x/cockpit-scheduled-tasks"
+}
+
+# Scheduled Tasks took over Settings' Scheduled tasks and Webhooks pages: install its helper, then move them over.
+finish_scheduled_tasks() {
+    stage=$1
+    [ -f "$stage/cockpit-scheduled-tasks-runner" ] || { say "  cockpit-scheduled-tasks-runner is missing"; return 1; }
+    mv "$stage/cockpit-scheduled-tasks-runner" "$TMP/scheduled-tasks-runner" || return 1
+    user_install "$stage" cockpit-scheduled-tasks || return 1
+    install -d -m 0755 "$ROOT/usr/local/sbin" || return 1
+    install -m 0755 "$TMP/scheduled-tasks-runner" "$ROOT/usr/local/sbin/cockpit-scheduled-tasks-runner.new" || return 1
+    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-scheduled-tasks-runner.new" || return 1; fi
+    mv "$ROOT/usr/local/sbin/cockpit-scheduled-tasks-runner.new" "$ROOT/usr/local/sbin/cockpit-scheduled-tasks-runner" || return 1
+    if [ -z "$ROOT" ]; then
+        if out=$("$ROOT/usr/local/sbin/cockpit-scheduled-tasks-runner" migrate 2>&1); then
+            printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  moved over from Settings: $out"
+        else
+            say "  could not move scheduled tasks or webhooks over from Settings: $out"; return 1
+        fi
+    fi
+}
+
 do_network() {
     tag=$1
     per_user_archive cockpit-network "$tag" "cockpit-network-$tag.tar.gz" cockpit-network || return
@@ -279,7 +318,8 @@ source_version() { # plugin source-folder
 }
 
 package_id() {
-    case "$1" in media-manager) echo disk-usage ;; settings) echo cockpit-settings ;; network) echo cockpit-network ;; *) echo "$1" ;; esac
+    case "$1" in media-manager) echo disk-usage ;; settings) echo cockpit-settings ;; network) echo cockpit-network ;;
+        scheduled-tasks) echo cockpit-scheduled-tasks ;; *) echo "$1" ;; esac
 }
 
 # Which folder Cockpit loads each package from for this account ("name path" lines).
@@ -373,6 +413,10 @@ from_source() { # plugin source-folder version
         settings)
             stage_files "$2" "$TMP/settings-stage" app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
             finish_settings "$TMP/settings-stage" ;;
+        scheduled-tasks)
+            stage_files "$2" "$TMP/scheduled-tasks-stage" tasks-system.js app.js app.css index.html webhooks.html manifest.json \
+                README.md VERSION LICENSE cockpit-scheduled-tasks-runner || return 1
+            finish_scheduled_tasks "$TMP/scheduled-tasks-stage" ;;
         network)
             stage_files "$2" "$TMP/network-stage" ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-network-runner || return 1
@@ -427,6 +471,22 @@ remove_plugin() { # plugin
             delete_from_account cloud-sync || return 1
             forget_override cloud-sync
             say "  Cloud Sync's jobs, schedules, credentials and job runner are kept, so scheduled jobs keep running." ;;
+        scheduled-tasks)
+            delete_from_account cockpit-scheduled-tasks || return 1
+            # Failure alerts and the webhook listener run this plugin's helper, so they go too. Tasks are plain
+            # systemd timers and cron jobs that don't need it, so they keep running; webhooks' own services stay.
+            for unit in cockpit-scheduled-tasks-watch.timer cockpit-scheduled-tasks-watch.service cockpit-scheduled-tasks-webhooks.service; do
+                if [ -e "$ROOT/etc/systemd/system/$unit" ]; then
+                    if [ -z "$ROOT" ]; then systemctl disable --now "$unit" >/dev/null 2>&1 || true; fi
+                    rm -f -- "$ROOT/etc/systemd/system/$unit"
+                    say "  turned off $unit"
+                fi
+            done
+            if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+            path="$ROOT/usr/local/sbin/cockpit-scheduled-tasks-runner"
+            if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
+            forget_override cockpit-scheduled-tasks
+            say "  Tasks keep running. Settings and logs are kept in /etc/cockpit-scheduled-tasks and /var/log/cockpit-scheduled-tasks." ;;
         network)
             delete_from_account cockpit-network || return 1
             delete_from_account tailscale || return 1
@@ -438,28 +498,21 @@ remove_plugin() { # plugin
         settings)
             delete_from_account cockpit-settings || return 1
             delete_from_account cockpit-system || return 1
-            # The failure alerts check runs Settings' helper, so it goes too. Tasks made in Scheduled tasks
-            # are plain systemd timers that don't need Settings, so they stay.
-            if [ -e "$ROOT/etc/systemd/system/cockpit-settings-task-watch.timer" ]; then
-                if [ -z "$ROOT" ]; then systemctl disable --now cockpit-settings-task-watch.timer >/dev/null 2>&1 || true; fi
-                rm -f -- "$ROOT/etc/systemd/system/cockpit-settings-task-watch.timer" "$ROOT/etc/systemd/system/cockpit-settings-task-watch.service"
-                if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
-                say "  turned off failure alerts for scheduled tasks"
-            fi
-            # The webhook listener runs Settings' helper too. Webhooks' own services stay, but nothing calls them.
-            if [ -e "$ROOT/etc/systemd/system/cockpit-settings-webhooks.service" ]; then
-                if [ -z "$ROOT" ]; then systemctl disable --now cockpit-settings-webhooks.service >/dev/null 2>&1 || true; fi
-                rm -f -- "$ROOT/etc/systemd/system/cockpit-settings-webhooks.service"
-                if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
-                say "  turned off the webhook listener"
-            fi
+            # Units left from before Scheduled Tasks took them over still run this helper: turn them off with it.
+            for unit in cockpit-settings-task-watch.timer cockpit-settings-task-watch.service cockpit-settings-webhooks.service; do
+                if [ -e "$ROOT/etc/systemd/system/$unit" ]; then
+                    if [ -z "$ROOT" ]; then systemctl disable --now "$unit" >/dev/null 2>&1 || true; fi
+                    rm -f -- "$ROOT/etc/systemd/system/$unit"
+                    say "  turned off $unit"
+                fi
+            done
             for path in "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/etc/cron.d/cockpit-settings" \
                 "$ROOT/usr/local/sbin/cockpit-system-runner" "$ROOT/etc/cron.d/cockpit-system"; do
                 if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
             done
             forget_override cockpit-settings
             forget_override cockpit-system
-            say "  Settings' logs and settings are kept, and tasks made in Scheduled tasks keep running. To install it again, run this installer from the command line." ;;
+            say "  Settings' logs and settings are kept. To install it again, run this installer from the command line." ;;
     esac
 }
 
@@ -512,6 +565,7 @@ run_all() {
             storage-console) step=do_storage_console ;;
             cloud-sync) step=do_cloud_sync ;;
             settings) step=do_settings ;;
+            scheduled-tasks) step=do_scheduled_tasks ;;
             network) step=do_network ;;
         esac
         status=2

@@ -96,6 +96,7 @@ const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result:
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
+    if (argv[0] === "/usr/local/sbin/cockpit-scheduled-tasks-runner" && argv[1] === "tasks") return JSON.stringify(TASKS);
     const runner = argv.indexOf("/usr/local/sbin/cockpit-settings-runner");
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
@@ -209,118 +210,19 @@ with tempfile.TemporaryDirectory() as folder:
                 "els => els.filter(e => e.closest('table').querySelector('th') && e.closest('table').innerText.includes('Comes from'))"
                 ".map(e => Math.round(e.getBoundingClientRect().right))")
             assert len(lefts) >= 2 and len(set(lefts)) == 1, f"{label} buttons end at {lefts}"
-        # Scheduled tasks: owners, states and results show; actions line up; filters, output and the dialogs work.
+        # Scheduled tasks and webhooks are in the Scheduled Tasks plugin: old links say so and open it.
+        assert page.locator(".sidebar a[href='#/tasks'], .sidebar a[href='#/webhooks']").count() == 0
         page.goto(f"{base}?n=30#/tasks")
-        page.wait_for_selector(".task-table tr:has-text('Nightly photos') >> text=Managed by Cloud Sync", timeout=10000)
-        assert page.locator(".task-table tr:has-text('Say hello') >> text=Disabled").count() == 1
-        assert page.locator(".task-table tr:has-text('Discard unused') >> text=Disabled").count() == 1
-        assert page.locator(".task-table tr:has-text('Discard unused') button:text-is('Enable')").count() == 1
-        assert page.locator(".task-table tr:has-text('YouTube') >> text=Failed").count() == 1
-        assert page.locator(".task-table tr:has-text('Container auto-update') button:text-is('Stop')").count() == 1, "a running task offers Stop"
-        assert page.locator(".task-table tr:has-text('cron.daily') >> text=Runs 3 scripts: apt-compat, dpkg, logrotate").count() == 1
-        assert page.locator("text=in the server's time zone, Australia/Adelaide").count() == 1
-        assert page.locator(".task-table th:text-is('Last status')").count() == 1
-        for column in range(1, 6):  # three over two, or five in a row
-            rights = page.locator(f".task-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
-                "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
-            assert len(rights) == 7 and len(set(rights)) == 1, f"action column {column} ends at {rights}"
-        page.click(".seg button:has-text('Disabled')")
-        assert page.locator(".task-table tbody tr").count() == 2
-        page.click(".seg button:has-text('Accounts')")
-        assert page.locator(".task-table tbody tr").count() == 2
-        page.click(".seg button:has-text('Failed')")
-        assert page.locator(".task-table tbody tr").count() == 1
-        page.click(".seg button:has-text('Plugins')")
-        assert page.locator(".task-table tbody tr").count() == 2
-        page.click(".seg button:has-text('All')")
-        page.fill(".task-toolbar input", "hello")
-        assert page.locator(".task-table tbody tr").count() == 1
-        page.fill(".task-toolbar input", "")
-        page.click(".task-table tr:has-text('Write a nightly report') button:text-is('History')")
-        page.wait_for_selector("pre.task-output:has-text('report done')", timeout=10000)
-        assert page.locator(".run-table tbody tr").count() == 2 and page.locator(".run-table >> text=Timed out").count() == 1
-        page.click(".run-table tr:has-text('Timed out') button:text-is('Show output')")
-        page.wait_for_selector("pre.task-output:has-text('slow run')", timeout=10000)
-        shots(page, "tasks-output", ready="pre.task-output", reload=False)
-        # Alerts: saved with the address, then a test is sent.
-        page.check(".panel:has-text('Failure alerts') input[type=checkbox]")
-        page.fill("input[aria-label='Send alerts to']", "https://ntfy.sh/example-topic")
-        page.click("button:text-is('Save and send a test')")
-        page.wait_for_function("window.alertTested", timeout=10000)
-        assert page.evaluate("window.savedAlerts") == {"enabled": True, "url": "https://ntfy.sh/example-topic"}
-        page.click("button:text-is('New task')")
-        page.wait_for_selector(".task-preview:has-text('Daily at 02:30')", timeout=10000)
-        page.select_option("select[aria-label='Start from']", "docker")
-        assert page.input_value("input[aria-label='Working folder']") == "/srv/compose" and page.locator(".more-options[open]").count() == 1
-        assert "docker compose pull" in page.input_value("textarea[aria-label='Command']")
-        page.select_option("select[aria-label='Start from']", "")
-        page.fill("input[aria-label='Name']", "nightly-backup")
-        page.fill("textarea[aria-label='Command']", "rsync -a /srv/data /mnt/backup/")
-        page.select_option("select[aria-label='How often']", "weekly")
-        assert page.locator(".days").is_visible() and not page.locator("input[aria-label='Day of the month']").is_visible()
-        shots(page, "tasks-new", ready=".task-preview", reload=False)
-        page.locator(".modal button:has-text('Create')").click()
-        page.wait_for_function("window.savedTask", timeout=10000)
-        saved = page.evaluate("window.savedTask")
-        assert saved["name"] == "nightly-backup" and saved["schedule"]["kind"] == "weekly" and saved["schedule"]["days"] == ["Mon"], saved
-        assert saved["timeLimit"] == 60 and saved["workdir"] == "/srv/compose" and saved["env"] == [], saved
-        # Editing a task made here shows its extra options.
-        page.wait_for_selector(".modal", state="detached", timeout=10000)
-        page.click(".task-table tr:has-text('Write a nightly report') button:text-is('Edit')")
-        page.wait_for_selector(".more-options[open]", timeout=10000)
-        assert page.input_value("select[aria-label='Stop after']") == "60" and page.input_value("textarea[aria-label='Environment variables']") == "GREETING=hello"
-        shots(page, "tasks-edit-timer", ready=".more-options[open]", reload=False)
-        page.click(".modal button:text-is('Cancel')")
-        page.click(".task-table tr:has-text('Say hello') button:text-is('Edit')")
-        page.wait_for_selector("input[aria-label='Cron schedule']", timeout=10000)
-        assert page.input_value("input[aria-label='Cron schedule']") == "*/5 * * * *"
-        shots(page, "tasks-edit-cron", ready="input[aria-label='Cron schedule']", reload=False)
-        # A package timer's schedule can be changed, and restored.
-        page.goto(f"{base}?n=50#/tasks")
-        page.click(".task-table tr:has-text('Discard unused') button:text-is('Schedule')")
-        page.wait_for_selector(".modal >> text=Restore the package's schedule", timeout=10000)
-        page.select_option(".modal select[aria-label='How often']", "daily")
-        page.fill(".modal input[aria-label='At']", "04:45")
-        shots(page, "tasks-schedule", ready=".modal .task-preview", reload=False)
-        page.locator(".modal button:text-is('Save')").click()
-        page.wait_for_function("window.savedTask && window.savedTask.id === 'timer:fstrim.timer'", timeout=10000)
-        assert page.evaluate("window.savedTask") == {"id": "timer:fstrim.timer", "schedule": {"kind": "daily", "time": "04:45"}, "randomDelay": 0}
-        # Webhooks: the list, history with calls, a new webhook that starts a task, and the listener's addresses.
-        page.goto(f"{base}?n=60#/webhooks")
-        page.wait_for_selector(".hook-table tr:has-text('Deploy the site') >> text=100.64.0.9", timeout=10000)
-        assert page.locator(".hook-table tr:has-text('Report now') >> text=Disabled").count() == 1
-        assert page.locator(".hook-table tr:has-text('Report now') button:text-is('Enable')").count() == 1
-        assert page.locator(".hook-table .hook-url .mono:text-is('100.64.0.5:9091')").count() == 2, "the list shows where, not the secret"
-        assert "s" * 43 not in page.locator(".hook-table").inner_html(), "secrets aren't in the list"
-        for column in range(1, 6):
-            rights = page.locator(f".hook-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
-                "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
-            assert len(rights) == 2 and len(set(rights)) == 1, f"webhook action column {column} ends at {rights}"
-        page.click(".hook-table tr:has-text('Deploy the site') button:text-is('History')")
-        page.wait_for_selector(".task-history >> text=409 Already running", timeout=10000)
-        shots(page, "webhooks", ready=".task-history", reload=False)
-        page.click("button:text-is('New webhook')")
-        page.fill(".modal input[aria-label='Name']", "report-now-2")
-        page.select_option(".modal select[aria-label='What it does']", "task")
-        assert not page.locator(".modal textarea[aria-label='Command']").is_visible()
-        shots(page, "webhooks-new", ready=".modal", reload=False)
-        page.locator(".modal button:text-is('Create')").click()
-        page.wait_for_function("window.savedHook", timeout=10000)
-        hook = page.evaluate("window.savedHook")
-        assert hook["kind"] == "task" and hook["task"] == "timer:cockpit-task-nightly-report.timer" and hook["name"] == "report-now-2", hook
-        page.wait_for_selector(".overlay", state="detached", timeout=10000)
-        assert page.locator(".bind-list input[value='iface:tailscale0']").is_checked()
-        assert page.locator(".bind-list input[value='addr:100.64.0.5']").is_disabled(), "a chosen interface includes its addresses"
-        assert page.locator(".bind-list input[value^='iface:veth']").count() == 0, "container links are left out"
-        names = page.locator(".bind-if .bind-name .mono").all_inner_texts()
-        assert names == ["tailscale0", "eth0", "docker0", "lo"], names
-        page.check(".bind-list input[value='addr:192.0.2.10']")
-        page.locator(".panel:has-text('Listener')").scroll_into_view_if_needed()
-        shots(page, "webhooks-listener", ready=".bind-list", reload=False)
-        page.click(".panel:has-text('Listener') button:text-is('Save')")
-        page.wait_for_function("window.savedListener", timeout=10000)
-        listener = page.evaluate("window.savedListener")
-        assert sorted(listener.pop("binds")) == ["addr:192.0.2.10", "iface:tailscale0"] and listener == {"enabled": True, "port": 9091, "tls": True}, listener
+        page.click("button:text-is('Open Scheduled Tasks')")
+        assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks"
+        page.goto(f"{base}?n=31#/webhooks")
+        page.click("button:text-is('Open Webhooks')")
+        assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks/webhooks"
+        # The Overview still summarises tasks, from Scheduled Tasks' helper.
+        page.goto(f"{base}?n=32#/overview")
+        page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)
+        page.click("button:text-is('See failed tasks')")
+        assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks"
         # The firewall is in Network now: an old link explains that and opens it.
         assert page.locator(".sidebar a[href='#/firewall']").count() == 0
         page.goto(f"{base}?n=70#/firewall")
@@ -352,12 +254,7 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.feedArgs && window.feedArgs[0] === '168'", timeout=10000)
         page.click(".feed-row:has-text('Allow-EmbyServer-8096')")
         page.wait_for_selector(".feed-detail button:text-is('View the full log')", timeout=10000)
-        # Overview: a Scheduled tasks summary with the failed task.
-        page.goto(f"{base}?n=40#/overview")
-        page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)
-        page.click("button:text-is('See failed tasks')")
-        page.wait_for_selector(".seg button.on:has-text('Failed')", timeout=10000)
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print(f"All {len(PAGE_TITLES)} Settings pages drew in Chrome without errors; the Cockpit pages and Scheduled tasks buttons line up, and the task dialogs work.")
+print(f"All {len(PAGE_TITLES)} Settings pages drew in Chrome without errors; the Plugins page lines up, and links to Network and Scheduled Tasks work.")
