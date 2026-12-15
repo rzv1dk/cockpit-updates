@@ -124,7 +124,12 @@ def run(base, root, *args, as_user=None):
     env = {"PATH": os.environ["PATH"], "INSTALL_ALL_TEST_RELEASES": str(base), "INSTALL_ALL_TEST_ROOT": str(root)}
     argv = ["sh", str(script), *args]
     if as_user:
-        argv = ["runuser", "-u", as_user, "--", "env", *[f"{k}={v}" for k, v in env.items()], *argv]
+        # A copy the other account can read: the checkout may sit in a home folder it can't enter (as on GitHub's runners).
+        readable = Path(tempfile.mkdtemp(prefix="install-all-")) / "install-all.sh"
+        readable.write_text(script.read_text())
+        readable.parent.chmod(0o755)
+        readable.chmod(0o644)
+        argv = ["runuser", "-u", as_user, "--", "env", *[f"{k}={v}" for k, v in env.items()], "sh", str(readable), *args]
     done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
     log = base / "installers.log"
     done.calls = log.read_text().splitlines() if log.exists() else []
