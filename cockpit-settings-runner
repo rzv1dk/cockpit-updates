@@ -30,7 +30,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.7.2"
+VERSION = "0.8.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -1440,7 +1440,7 @@ def main(args):
         target = WEBHOOKS_RUNNER if args == ["webhook-serve"] else SCHEDULED_TASKS_RUNNER
         if os.access(target, os.X_OK):
             os.execv(target, [target, *args])
-        raise RuntimeError("Scheduled tasks and webhooks have moved to the Scheduled Tasks and Webhooks plugins. Install them from Settings > Plugins.")
+        raise RuntimeError("Scheduled tasks and webhooks have moved to the Scheduled Tasks and Webhooks plugins. Install them from Updates > Plugins.")
     elif args == ["migrate"]:
         print(json.dumps(migrate()))
     elif args == ["clear"]:

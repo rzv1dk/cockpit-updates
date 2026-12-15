@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.7.2";
+const VERSION = "0.8.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -180,7 +180,7 @@ function showLog(entry) {
     update();
 }
 function clearLogs() {
-    modal("Clear logs and history", h("p", {}, "Permanently delete all Settings plugin log files and their history records? Package settings, schedules and the release preflight are kept. Clearing is refused while an operation is running."),
+    modal("Clear logs and history", h("p", {}, "Permanently delete all of this plugin's log files and their history records? Package settings, schedules and the release preflight are kept. Clearing is refused while an operation is running."),
         "Clear logs", async () => {
             const r = await SYS.clear();
             toast(`Removed ${r.removed} log and history files.`);
@@ -224,12 +224,12 @@ function scheduleEnable() {
     modal("Configure daily package updates", [
         h("label", {}, "Time (server local time) ", time),
         h("p", {}, "Runs apt-get update and apt-get upgrade daily."),
-        duplicate ? banner("warn", `Another automatic patch timer is active. Schedules may overlap${state.data?.legacyPatchTimer === "active" ? `, and ${state.data.otherPatcherName || "the other patch job"} may reboot this server` : ""}. The Settings plugin does not disable it.`) : null,
+        duplicate ? banner("warn", `Another automatic patch timer is active. Schedules may overlap${state.data?.legacyPatchTimer === "active" ? `, and ${state.data.otherPatcherName || "the other patch job"} may reboot this server` : ""}. This plugin does not disable it.`) : null,
         state.data?.cron !== "active" ? banner("warn", "Cron is not running, so this schedule will not run until cron is started separately.") : null,
     ], "Save schedule", async () => { await SYS.schedule("enable", time.value); toast("Daily schedule saved."); await refresh() });
 }
 function scheduleDisable() {
-    modal("Disable Settings schedule", h("p", {}, "Disable only the Settings plugin schedule? Shared cron and other update timers are unchanged."),
+    modal("Disable the update schedule", h("p", {}, "Disable only this plugin's update schedule? Shared cron and other update timers are unchanged."),
         "Disable schedule", async () => { await SYS.schedule("disable"); toast("Daily schedule disabled."); await refresh() });
 }
 function title(name, description) {
@@ -238,8 +238,8 @@ function title(name, description) {
 function warnings(d) {
     return [
         d && d.version !== VERSION ? banner("bad", `The privileged helper (${d.version || "unknown"}) and web interface (${VERSION}) do not match. Updating operations are disabled until the versions match: update Settings in Plugins.`) : null,
-        d?.legacyPatchTimer === "active" ? banner("warn", `${d.otherPatcherName || "Another patch job"} is active. It is separate from the Settings plugin and may reboot this server. Enabling another schedule can duplicate updates.`) : null,
-        d?.rebootRequired ? banner("warn", "A package has requested a reboot. The Settings plugin does not reboot automatically for routine package updates.") : null,
+        d?.legacyPatchTimer === "active" ? banner("warn", `${d.otherPatcherName || "Another patch job"} is active. It is separate from this plugin and may reboot this server. Enabling another schedule can duplicate updates.`) : null,
+        d?.rebootRequired ? banner("warn", "A package has requested a reboot. This plugin does not reboot automatically for routine package updates.") : null,
         d?.running ? banner("info", `Operation running: ${d.running.action}. Open Logs to review its output.`) : null,
         d?.history?.some(r => r.status === "interrupted") ? banner("bad", "A previous operation was interrupted. Inspect its log and package state before retrying.") : null,
     ];
@@ -330,7 +330,7 @@ function overview(d) {
         panel("System", h("p", {}, d.os.name, ` · ${d.os.host}`),
             h("p", {}, "Cron: ", badge(d.cron === "active" ? "Running" : "Not running", d.cron === "active" ? "ok" : "bad"),
                 ` · starts at boot: ${d.cronEnabled === "enabled" ? "yes" : "no"}`),
-            h("p", {}, "Settings plugin schedule: ", badge(d.schedule.enabled ? `Daily ${d.schedule.time}` : "Disabled", d.schedule.enabled ? "ok" : "")),
+            h("p", {}, "Daily update schedule: ", badge(d.schedule.enabled ? `Daily ${d.schedule.time}` : "Disabled", d.schedule.enabled ? "ok" : "")),
             h("p", { class: "help" }, "Routine updates use apt-get upgrade without package removals. Release upgrades are separate and are never scheduled.")),
         tasksSummary(), extractPanel(d), packageSummary(), releaseSummary()];
 }
@@ -379,7 +379,7 @@ function release(d) {
             h("p", { class: "help" }, "Only the next release offered by the official tool is supported; reaching a later version may require multiple upgrades. Preflight does not verify backups, predict release-upgrade package removals, validate third-party repositories or guarantee upgrade success."))];
 }
 function schedulePage(d) {
-    return [title("Automatic Updates", "Manage the Settings plugin schedule without changing other schedulers."), warnings(d),
+    return [title("Automatic Updates", "Manage this plugin's update schedule without changing other schedulers."), warnings(d),
         updateScheduleSummary(d),
         panel("Daily schedule", d.schedule.error ? banner("bad", d.schedule.error) : null,
             h("p", {}, d.schedule.enabled ? `Enabled daily at ${d.schedule.time} (server time).` : "Disabled."),
@@ -389,7 +389,7 @@ function schedulePage(d) {
             h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-settings entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
 }
 /* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
-const FEED_SOURCES = { all: "All sources", changes: "Changes in Settings and its plugins", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
+const FEED_SOURCES = { all: "All sources", changes: "Changes in Updates and the other plugins", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
                        packages: "Packages", tasks: "Scheduled tasks and webhooks" };
 const SOURCE_BADGES = { changes: ["Change", "info"], system: ["System", ""], firewall: ["Firewall", "warn"], signins: ["Sign-in", ""],
                         packages: ["Packages", "ok"], tasks: ["Tasks", "info"] };
@@ -430,7 +430,7 @@ function logsPage(d) {
                     e.source === "tasks" && e.title.startsWith("Webhook") ? button("Open Webhooks", () => openScheduledTasks("webhooks")) : null,
                     e.source === "tasks" && e.title.startsWith("Task") ? button("Open Scheduled Tasks", () => openScheduledTasks()) : null))) : null];
     };
-    return [title("Logs", "One timeline of this server: changes made in Settings and Network, the system journal, the firewall, sign-ins and sudo, package installs, and scheduled task and webhook runs."),
+    return [title("Logs", "One timeline of this server: changes made in Updates and the other plugins, the system journal, the firewall, sign-ins and sudo, package installs, and scheduled task and webhook runs."),
         warnings(d),
         state.feedError ? banner("bad", state.feedError) : null,
         panel("Logs",
@@ -453,10 +453,10 @@ function logsPage(d) {
                 : h("p", { class: "empty" }, "Nothing matches. Try a longer time range, Everything, or another source."),
             list.length > shown.length ? h("div", { class: "toolbar" }, button(`Show more (${list.length - shown.length} left)`, () => { state.feedShown += 200; render() })) : null,
             feed?.truncated || feed?.capped?.length ? h("p", { class: "help" }, `Only the newest entries are loaded${feed.capped?.length ? ` (for ${feed.capped.map(c => FEED_SOURCES[c]).join(", ")})` : ""}; choose a shorter time range or the Errors level to see older ones.`) : null,
-            h("p", { class: "help" }, `Times are in the server's time zone${feed?.timezone ? `, ${feed.timezone}` : ""}. Click an entry for the full text. Changes made in Settings and Network are always listed; the level applies to the other sources. The firewall's entries need logging on (Network → Firewall → Settings).`)),
-        panel("Settings' own logs",
-            h("p", { class: "help" }, "Settings keeps a log file for each change it makes (shown under Changes in Settings). Clearing deletes those files and the history, not the system's logs. It is refused during a running operation. Logs are restricted to administrators and may contain repository URLs or other sensitive system details."),
-            h("div", { class: "toolbar" }, button("Clear Settings' logs", clearLogs, { disabled: d.version !== VERSION || !!d.running || state.busy })))];
+            h("p", { class: "help" }, `Times are in the server's time zone${feed?.timezone ? `, ${feed.timezone}` : ""}. Click an entry for the full text. Changes made in Updates and the other plugins are always listed; the level applies to the other sources. The firewall's entries need logging on (Network → Firewall → Settings).`)),
+        panel("This plugin's own logs",
+            h("p", { class: "help" }, "Updates keeps a log file for each change it makes (shown under Changes). Clearing deletes those files and the history, not the system's logs. It is refused during a running operation. Logs are restricted to administrators and may contain repository URLs or other sensitive system details."),
+            h("div", { class: "toolbar" }, button("Clear this plugin's logs", clearLogs, { disabled: d.version !== VERSION || !!d.running || state.busy })))];
 }
 function webAccessPanel() {
     return panel("Cockpit web access",
@@ -467,10 +467,10 @@ function webAccessPanel() {
 function settingsPage(d) {
     const stale = d.version && d.version !== VERSION;
     return [title("Settings", "Cockpit web access and version information."), warnings(d), webAccessPanel(),
-        panel("Settings web interface and helper",
+        panel("Updates: web interface and helper",
             h("p", {}, `Interface version: ${VERSION_LABEL} · Helper version: ${d.version || "unknown"}`),
-            stale ? banner("warn", "The interface and helper versions differ. Update Settings in Plugins to bring them back in step.") : null,
-            h("p", { class: "help" }, "Settings is installed, updated and removed in ",
+            stale ? banner("warn", "The interface and helper versions differ. Update it in Plugins to bring them back in step.") : null,
+            h("p", { class: "help" }, "Updates is installed, updated and removed in ",
                 h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"),
                 ", with the other plugins."))];
 }
@@ -697,7 +697,7 @@ function cockpitPagesPanel() {
                     page.kind === "core" ? slot("Remove")
                         : button("Remove", () => void removeCockpitPage(page), { kind: "danger", disabled: busy }))))))),
         h("div", { class: "panel-body" }, h("p", { class: "help" },
-            "Disable hides a page from Cockpit for every account without deleting anything; Enable brings it back. Remove deletes it: pages from an Ubuntu package are removed with apt after showing what it will remove. Built-in pages can be disabled but not removed, and Overview and Settings always stay enabled.")));
+            "Disable hides a page from Cockpit for every account without deleting anything; Enable brings it back. Remove deletes it: pages from an Ubuntu package are removed with apt after showing what it will remove. Built-in pages can be disabled but not removed, and Overview and Updates always stay enabled.")));
 }
 
 function installRunPanel() {
@@ -851,12 +851,12 @@ function render() {
     if (!root) return;
     let body;
     if (state.page === "plugins") body = pluginsPage();
-    else if (state.admin !== true) body = [title("Settings", "Administrative access is required."), banner("warn", "Turn on administrative access in Cockpit's top bar to manage updates.")];
-    else if (!state.data) body = [title("Settings", "Loading system information."), state.error ? banner("bad", state.error) : h("p", {}, "Loading…")];
+    else if (state.admin !== true) body = [title("Updates", "Administrative access is required."), banner("warn", "Turn on administrative access in Cockpit's top bar to manage updates.")];
+    else if (!state.data) body = [title("Updates", "Loading system information."), state.error ? banner("bad", state.error) : h("p", {}, "Loading…")];
     else body = [state.error ? banner("bad", state.error) : null, (pages[state.page] || overview)(state.data)];
     root.replaceChildren(
-        h("header", { class: "topbar" }, h("div", { class: "brand", title: `Settings ${VERSION_LABEL}` },
-            h("span", { class: "logo" }, icon("logo")), "Settings", h("span", { class: "sub" }, `v${VERSION_LABEL}`)),
+        h("header", { class: "topbar" }, h("div", { class: "brand", title: `Updates ${VERSION_LABEL}` },
+            h("span", { class: "logo" }, icon("logo")), "Updates", h("span", { class: "sub" }, `v${VERSION_LABEL}`)),
             h("span", { class: "spacer" }),
             state.admin === false
                 ? h("span", { class: "chip warn", title: "Turn on administrative access in Cockpit's top bar" }, icon("lock"), "Limited access")

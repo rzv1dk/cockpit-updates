@@ -132,7 +132,7 @@ def run(base, root, *args, as_user=None):
 
 
 def run_logs(root):
-    """The runs kept for Settings' Logs page: {id: (record, log text)}."""
+    """The runs kept for Updates' Logs page: {id: (record, log text)}."""
     logs = root / "var/log/cockpit-settings"
     found = {}
     for record in sorted(logs.glob("*.json")) if logs.exists() else []:
@@ -183,13 +183,13 @@ try:
         assert done.returncode == 0, done.stdout + done.stderr
         assert loads(done) == dict.fromkeys(everything, "1.0.0"), repr(done.stdout[-900:]) + done.stderr
         assert done.calls == [f"media-manager-release --user {USER}", "storage-console-release "], done.calls
-        # The run is kept for Settings' Logs page: its output and a record of how it went.
+        # The run is kept for Updates' Logs page: its output and a record of how it went.
         logs = run_logs(root)
         assert len(logs) == 1, logs
         record, text = next(iter(logs.values()))
         assert record["action"] == "Plugins: install or update all" and record["status"] == "ok", record
         assert record["started"] <= record["finished"] and "Cockpit now loads" in text and "== settings" in text
-        assert "This run's log is kept in Settings, Logs" in done.stdout
+        assert "This run's log is kept in Updates, Logs" in done.stdout
         assert not (data / "cockpit-settings/cockpit-settings-runner").exists() and runner.stat().st_mode & 0o777 == 0o755
         net_runner = root / "usr/local/sbin/cockpit-network-runner"
         assert not (data / "cockpit-network/cockpit-network-runner").exists() and net_runner.stat().st_mode & 0o777 == 0o755

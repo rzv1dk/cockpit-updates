@@ -1,6 +1,6 @@
-# Settings
+# Updates
 
-Settings (called System before version 0.2.7) is a local Cockpit plugin for Debian and Ubuntu package patching and for managing the other Cockpit plugins. It is independent of Cloud Sync and Storage Console, but uses their layout and colors.
+Updates (called Settings until 0.8.0, and System before 0.2.7; the repository is still cockpit-settings) is a local Cockpit plugin for Debian and Ubuntu package patching and for managing the other Cockpit plugins. It is independent of Cloud Sync and Storage Console, but uses their layout and colors.
 
 ## What it does
 

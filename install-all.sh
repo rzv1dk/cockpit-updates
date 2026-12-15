@@ -661,7 +661,7 @@ run_all() {
     say "Reload Cockpit in your browser (Ctrl+Shift+R) to see the changes."
 }
 
-# ---------- logging: each run is kept beside Settings' own logs (Settings, Logs) ----------
+# ---------- logging: each run is kept beside Settings' own logs (Updates, Logs) ----------
 LOGDIR="$ROOT/var/log/cockpit-settings"
 if [ -n "$remove" ]; then action="Plugins: remove $(printf '%s' "$selected" | sed 's/^ //; s/ /, /g')"
 elif [ -n "$only$skip" ]; then action="Plugins: install or update $(printf '%s' "$selected" | sed 's/^ //; s/ /, /g')"
@@ -683,6 +683,6 @@ if [ -n "$LOG" ]; then
     printf '{"id": "%s", "action": "%s", "started": "%s", "finished": "%s", %s}\n' \
         "$ident" "$action" "$started" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$result" > "$LOGDIR/.$ident.json.tmp" &&
         chmod 0600 "$LOGDIR/.$ident.json.tmp" && mv "$LOGDIR/.$ident.json.tmp" "$LOGDIR/$ident.json"
-    say "This run's log is kept in Settings, Logs ($LOG)."
+    say "This run's log is kept in Updates, Logs ($LOG)."
 fi
 exit "$rc"

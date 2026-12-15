@@ -257,4 +257,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print(f"All {len(PAGE_TITLES)} Settings pages drew in Chrome without errors; the Plugins page lines up, and links to Network and Scheduled Tasks work.")
+print(f"All {len(PAGE_TITLES)} Updates pages drew in Chrome without errors; the Plugins page lines up, and links to Network and Scheduled Tasks work.")

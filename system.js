@@ -64,7 +64,7 @@ const SYS = (() => {
           versionFile: "src/app.js", installer: "storage-console" },
         { id: "cloud-sync", name: "Cloud Sync", repo: "rzv1dk/cockpit-cloud-sync", open: "/cloud-sync/settings",
           versionFile: "VERSION", installer: "cloud-sync" },
-        { id: "cockpit-settings", name: "Settings", repo: "rzv1dk/cockpit-settings", open: "/cockpit-settings/settings",
+        { id: "cockpit-settings", name: "Updates", repo: "rzv1dk/cockpit-settings", open: "/cockpit-settings/settings",
           versionFile: "VERSION", installer: "settings" },
         { id: "disk-usage", name: "Media Manager", repo: "rzv1dk/cockpit-media-manager", open: "/disk-usage/settings",
           versionFile: "payload/VERSION", installer: "media-manager" },
