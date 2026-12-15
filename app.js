@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.8.0";
+const VERSION = "0.9.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -332,7 +332,10 @@ function overview(d) {
                 ` · starts at boot: ${d.cronEnabled === "enabled" ? "yes" : "no"}`),
             h("p", {}, "Daily update schedule: ", badge(d.schedule.enabled ? `Daily ${d.schedule.time}` : "Disabled", d.schedule.enabled ? "ok" : "")),
             h("p", { class: "help" }, "Routine updates use apt-get upgrade without package removals. Release upgrades are separate and are never scheduled.")),
-        tasksSummary(), extractPanel(d), packageSummary(), releaseSummary()];
+        tasksSummary(), extractPanel(d), packageSummary(), releaseSummary(),
+        typeof PluginUpdate === "undefined" ? null : panel("Updates version", PluginUpdate.panel({ name: "Updates",
+            repo: "rzv1dk/cockpit-settings", installer: "settings", version: VERSION, versionFile: "VERSION" })),
+        h("p", { class: "help" }, "The other plugins are checked and updated on ", h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"), ".")];
 }
 function tasksSummary() {
     const list = state.tasks?.tasks;

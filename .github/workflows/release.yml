@@ -20,6 +20,7 @@ jobs:
           set -euo pipefail
           node --check app.js
           node --check system.js
+          node --check plugin-update.js
           python3 -m json.tool manifest.json > /dev/null
           sh -n install-all.sh
           sh -n install.sh
@@ -46,7 +47,7 @@ jobs:
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-settings
-          install -m 0644 app.js system.js app.css index.html manifest.json README.md VERSION build/stage/cockpit-settings/
+          install -m 0644 plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION build/stage/cockpit-settings/
           install -m 0755 cockpit-settings-runner build/stage/cockpit-settings/
           tar -C build/stage -czf "build/cockpit-settings-v${version}.tar.gz" cockpit-settings
           install -m 0644 install.sh build/install.sh

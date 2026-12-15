@@ -42,7 +42,7 @@ const PLUGINS = {plugins: {
     "disk-usage": {path: "/usr/local/share/cockpit/disk-usage", version: "2.5.3"}}, installAll: true};
 const NOW = Math.floor(Date.now() / 1000);
 const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
-const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Australia/Adelaide",
+const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Etc/UTC",
     alerts: {enabled: false, url: "", hasToken: false}, tasks: [
     {id: "timer:cockpit-task-nightly-report.timer", kind: "timer", name: "Write a nightly report", unit: "cockpit-task-nightly-report.timer",
      description: "Write a nightly report", command: "echo report\necho done", user: "tester", schedule: "*-*-* 02:30:00", calendar: "*-*-* 02:30:00",
@@ -70,7 +70,7 @@ const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone
      command: "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }", user: "root", schedule: "25 6 * * *",
      when: "Daily at 06:25", next: NOW + 20000, last: null, result: null, enabled: true, paused: false, owner: null, link: null,
      source: "/etc/crontab", createdHere: false, scripts: ["apt-compat", "dpkg", "logrotate"], anacron: false, can: can(true, false, false, false, true)}]};
-const HOOKS = {systemd: true, timezone: "Australia/Adelaide", accounts: ["root", "tester"],
+const HOOKS = {systemd: true, timezone: "Etc/UTC", accounts: ["root", "tester"],
     tasks: [{id: "timer:cockpit-task-nightly-report.timer", name: "Write a nightly report"}],
     listener: {enabled: true, port: 9091, tls: true, binds: ["iface:tailscale0"], active: "active", problem: "", certificate: true, firewall: "",
         interfaces: [{interface: "lo", addresses: ["127.0.0.1"], up: true}, {interface: "eth0", addresses: ["192.0.2.10"], up: true},
@@ -82,7 +82,7 @@ const HOOKS = {systemd: true, timezone: "Australia/Adelaide", accounts: ["root",
             {id: "report-now", name: "Report now", description: "Report now", kind: "task", task: "timer:cockpit-task-nightly-report.timer",
              taskName: "Write a nightly report", user: "root", allowGet: true, enabled: false, timeLimit: 0,
              urls: ["https://100.64.0.5:9091/hook/" + "t".repeat(43)], last: null, result: null, lastCall: null}]};
-const FEED = {timezone: "Australia/Adelaide", hours: 24, level: "warning", truncated: false, since: NOW - 86400,
+const FEED = {timezone: "Etc/UTC", hours: 24, level: "warning", truncated: false, since: NOW - 86400,
     counts: {changes: 1, system: 1, firewall: 1, signins: 1, packages: 1, tasks: 1},
     entries: [
         {at: NOW - 60, source: "firewall", level: "warning", title: "Blocked TCP 203.0.113.50 → 192.0.2.10:3389", message: "IN=eth0 SRC=203.0.113.50 DST=192.0.2.10 PROTO=TCP DPT=3389", port: "3389"},
@@ -221,6 +221,9 @@ with tempfile.TemporaryDirectory() as folder:
         # The Overview still summarises tasks, from Scheduled Tasks' helper.
         page.goto(f"{base}?n=32#/overview")
         page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)
+        # Its own version, checked against GitHub: up to date here, so there is no Update now.
+        page.wait_for_selector(f".pu >> text=Up to date (v{VERSION})", timeout=10000)
+        assert page.locator(".pu button:text-is('Update now')").count() == 0
         page.click("button:text-is('See failed tasks')")
         assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks"
         # The firewall is in Network now: an old link explains that and opens it.

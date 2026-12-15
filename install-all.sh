@@ -435,21 +435,21 @@ from_source() { # plugin source-folder version
         storage-console)
             storage_console_from_source "$2" "$3" || return 1 ;;
         cloud-sync)
-            stage_files "$2" "$TMP/cloud-sync-stage" app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run || return 1
+            stage_files "$2" "$TMP/cloud-sync-stage" plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
         settings)
-            stage_files "$2" "$TMP/settings-stage" app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
+            stage_files "$2" "$TMP/settings-stage" plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
             finish_settings "$TMP/settings-stage" ;;
         webhooks)
-            stage_files "$2" "$TMP/webhooks-stage" webhooks-system.js app.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/webhooks-stage" plugin-update.js webhooks-system.js app.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-webhooks-runner || return 1
             finish_webhooks "$TMP/webhooks-stage" ;;
         scheduled-tasks)
-            stage_files "$2" "$TMP/scheduled-tasks-stage" tasks-system.js app.js app.css index.html webhooks.html manifest.json \
+            stage_files "$2" "$TMP/scheduled-tasks-stage" plugin-update.js tasks-system.js app.js app.css index.html webhooks.html manifest.json \
                 README.md VERSION LICENSE cockpit-scheduled-tasks-runner || return 1
             finish_scheduled_tasks "$TMP/scheduled-tasks-stage" ;;
         network)
-            stage_files "$2" "$TMP/network-stage" ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/network-stage" plugin-update.js ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-network-runner || return 1
             finish_network "$TMP/network-stage" ;;
     esac
