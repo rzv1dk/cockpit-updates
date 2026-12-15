@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -1088,7 +1088,8 @@ const SERVICES = [["Custom", "", "any"], ["SSH", "22", "tcp"], ["HTTP", "80", "t
 const TAG_LABELS = { Tailscale: "Tailscale", PrivateNetworks: "Private networks", LocalNetwork: "Local network" };
 const endpointText = e => e.kind === "any" ? "Any" : e.kind === "tag" ? h("span", {}, TAG_LABELS[e.tag] || e.tag, h("span", { class: "sub" }, " (tag)"))
     : h("span", { class: "mono", title: e.addresses.join("\n") }, e.addresses[0], e.addresses.length > 1 ? h("span", { class: "sub" }, ` +${e.addresses.length - 1}`) : "");
-const actionBadge = a => badge(a === "allow" ? "Allow" : "Deny", a === "allow" ? "ok" : "bad");
+const ACTIONS = { allow: ["Allow", "ok"], deny: ["Deny", "bad"], reject: ["Reject", "bad"], limit: ["Limit", "ok"] };
+const actionBadge = a => badge(...(ACTIONS[a] || ACTIONS.deny));
 function defaultRules(fw, direction) {
     const d = fw.defaults;
     const rows = direction === "inbound"
@@ -1115,7 +1116,7 @@ function nsgRow(fw, r) {
     return h("tr", { class: off ? "paused" : "" },
         h("td", { class: "mono" }, String(r.priority)),
         h("td", { title: r.name }, h("div", { class: "name" }, r.name), r.description ? h("div", { class: "sub", title: r.description }, r.description) : null,
-            r.iface ? h("div", { class: "sub" }, `on ${r.iface}`) : null),
+            r.iface || r.log ? h("div", { class: "sub" }, [r.iface ? `on ${r.iface}` : "", r.log ? (r.log === "log" ? "logs new connections" : "logs all packets") : ""].filter(Boolean).join(" · ")) : null),
         h("td", { class: "mono" }, r.destinationPorts === "*" ? "Any" : r.destinationPorts, r.sourcePorts !== "*" ? h("div", { class: "sub" }, `from port ${r.sourcePorts}`) : null),
         h("td", {}, r.protocol === "any" ? "Any" : r.protocol.toUpperCase()),
         h("td", {}, endpointText(r.source)), h("td", {}, endpointText(r.destination)),
@@ -1184,10 +1185,10 @@ function firewallPage() {
                     : button(state.fwWorking ? "Working…" : "Turn on", turnOn, { kind: "primary", disabled: state.fwWorking }))),
             fw.active ? null : h("p", { class: "help" }, "The firewall is off: all traffic is allowed. You can set up rules first and turn it on when they're ready.")),
         panel("Security rules",
-            h("div", { class: "toolbar task-toolbar" },
-                h("div", { class: "seg" }, [["inbound", "Inbound security rules"], ["outbound", "Outbound security rules"]].map(([d, l]) =>
+            h("div", { class: "toolbar fw-toolbar" },
+                h("div", { class: "seg" }, [["inbound", "Inbound"], ["outbound", "Outbound"]].map(([d, l]) =>
                     button(`${l} (${count(d)})`, () => { state.fwDirection = d; render() }, { kind: d === direction ? "on" : "" }))),
-                h("input", { type: "search", placeholder: "Filter by name, port, address…", value: state.fwSearch, "aria-label": "Filter rules",
+                h("input", { type: "search", placeholder: "Filter rules", value: state.fwSearch, "aria-label": "Filter rules",
                     oninput: e => { state.fwSearch = e.target.value; render(); const i = document.querySelector("input[aria-label='Filter rules']"); i?.focus(); i?.setSelectionRange(i.value.length, i.value.length) } }),
                 h("span", { class: "spacer" }),
                 button(state.fwBusy ? "Loading…" : "Refresh", () => void loadFirewall(), { disabled: state.fwBusy }),
@@ -1204,12 +1205,17 @@ function firewallPage() {
             h("p", { class: "help" }, "Rules are checked from the lowest priority number up; the first enabled rule that matches decides; disabled rules are kept but not applied. Each rule becomes one or more ufw rules (labelled nsg:NAME), applied in that order. The default rules (65000 and up) are built into ufw.")),
         fw.foreign.length ? panel("Other ufw rules",
             h("p", {}, `${fw.foreign.length} ufw rule${fw.foreign.length === 1 ? " was" : "s were"} made outside this page. They're kept, and checked after the security rules.`),
-            h("ul", { class: "mono foreign" }, fw.foreign.map(r => h("li", {}, `ufw ${r.spec}`))),
+            h("table", { class: "grid ports-table foreign" }, h("tbody", {}, fw.foreign.map(r => h("tr", {},
+                h("td", { class: "mono" }, `ufw ${r.spec}`), h("td", {}, r.route ? h("span", { class: "sub" }, "Routed (forwarding)") : r.fromApp ? h("span", { class: "sub" }, "Uses an application profile as the source") : ""),
+                h("td", { class: "act" }, button("Delete", () => {
+                    if (!window.confirm(`Delete this ufw rule?\n\nufw ${r.spec}`)) return;
+                    void fwDo(extra => SYS.firewallRules({ op: "delete-other", spec: r.spec, ...extra }), "Deleted the ufw rule.");
+                }, { kind: "danger", disabled: state.fwWorking })))))),
             h("div", { class: "toolbar" }, button("Import as security rules", () => {
-                if (!window.confirm("Turn these ufw rules into security rules (priorities after the existing ones), so you can manage them here?")) return;
+                if (!window.confirm(`Turn ${fw.foreign.length} ufw rules into security rules (priorities after the existing ones, same order), so you can edit them here? Traffic is handled the same way afterwards.`)) return;
                 void fwDo(extra => SYS.firewallRules({ op: "import", ...extra }), r => `Done: ${r.changed}.`);
             }, { disabled: state.fwWorking })),
-            h("p", { class: "help" }, "Rules for application profiles and routed (forwarded) traffic can't be imported and stay as they are.")) : null,
+            h("p", { class: "help" }, "Import keeps each rule's action (including Limit and Reject), logging and order; application profiles become their ports. Routed (forwarding) rules can't be security rules and stay here, where they can be deleted.")) : null,
         panel("Open ports on this server",
             fw.ports.length ? h("table", { class: "grid ports-table" },
                 h("thead", {}, h("tr", {}, ["Port", "Protocol", "Program", "Listening on", "Inbound", ""].map(t => h("th", {}, t)))),
@@ -1252,7 +1258,7 @@ function fwSettingsPanel(fw) {
 function fwExport(fw) {
     const strip = r => ({ name: r.name, priority: r.priority, direction: r.direction, action: r.action, protocol: r.protocol,
         source: r.source, sourcePorts: r.sourcePorts, destination: r.destination, destinationPorts: r.destinationPorts,
-        iface: r.iface || "", description: r.description || "", enabled: r.enabled !== false });
+        iface: r.iface || "", description: r.description || "", enabled: r.enabled !== false, log: r.log || "" });
     const data = { format: "cockpit-settings-firewall", version: 1, exported: new Date().toISOString(),
         defaults: { incoming: fw.defaults.incoming, outgoing: fw.defaults.outgoing, routed: fw.defaults.routed, logging: fw.defaults.logging },
         rules: fw.rules.map(strip) };
@@ -1376,7 +1382,9 @@ function nsgEditor(fw, r, preset = {}) {
     const service = h("select", { "aria-label": "Service" }, SERVICES.map(([n, p, pr]) => h("option", { value: n, selected: !r && !preset.destinationPorts ? n === "Custom" : SERVICES.find(s => s[1] === v.destinationPorts && s[2] === v.protocol)?.[0] === n }, n)));
     const ports = h("input", { type: "text", value: v.destinationPorts || "", placeholder: "8080, 80,443 or 8000-8100; * for any", "aria-label": "Destination port ranges" });
     const protocol = seg("Protocol", v.protocol, [["any", "Any"], ["tcp", "TCP"], ["udp", "UDP"]]);
-    const action = seg("Action", v.action, [["allow", "Allow"], ["deny", "Deny"]]);
+    const action = seg("Action", v.action, [["allow", "Allow"], ["deny", "Deny"], ["reject", "Reject"], ...(direction === "inbound" ? [["limit", "Limit"]] : [])]);
+    const logSel = h("select", { "aria-label": "Logging" }, [["", "Off (default)"], ["log", "New connections"], ["log-all", "All packets"]]
+        .map(([val, l]) => h("option", { value: val, selected: val === (v.log || "") }, l)));
     const priority = h("input", { type: "number", class: "short", min: 100, max: 4096, value: nextPriority, "aria-label": "Priority" });
     const name = h("input", { type: "text", value: r?.name || preset.name || "", maxlength: 80, "aria-label": "Name" });
     const description = h("input", { type: "text", value: v.description || "", maxlength: 140, "aria-label": "Description" });
@@ -1390,7 +1398,7 @@ function nsgEditor(fw, r, preset = {}) {
         if (r || name.dataset.touched) return;
         const s = SERVICES.find(x => x[0] === service.value && x[1]);
         const what = s ? s[0].replace(/[^A-Za-z0-9]/g, "") : `Port_${(ports.value || "Any").replace(/[^0-9]+/g, "_")}`;
-        name.value = `${action.value === "allow" ? "Allow" : "Deny"}${src.value().kind === "tag" ? src.value().tag : src.value().kind === "ip" ? "Some" : "Any"}${what}${direction === "inbound" ? "Inbound" : "Outbound"}`;
+        name.value = `${(ACTIONS[action.value] || ACTIONS.allow)[0]}${src.value().kind === "tag" ? src.value().tag : src.value().kind === "ip" ? "Some" : "Any"}${what}${direction === "inbound" ? "Inbound" : "Outbound"}`;
     };
     name.addEventListener("input", () => { name.dataset.touched = "1" });
     if (!r && !preset.name) { autoName(); }
@@ -1402,16 +1410,17 @@ function nsgEditor(fw, r, preset = {}) {
         row("Service", service, h("span", { class: "help" }, "Fills in the port and protocol.")),
         row("Destination port ranges", ports),
         row("Protocol", protocol),
-        row("Action", action),
+        row("Action", action, h("span", { class: "help" }, "Deny drops silently; Reject refuses at once; Limit allows but blocks an address after 6 connections in 30 seconds (against password guessing).")),
         row("Priority", priority, h("span", { class: "help" }, "100 to 4096. Lower numbers are checked first.")),
         row("Name", name),
         row("Description", description),
         row("Interface", iface, h("span", { class: "help" }, "Only for traffic on this network interface. Usually Any.")),
+        row("Logging", logSel, h("span", { class: "help" }, "Writes matching traffic to the firewall log (shown in Logs).")),
         row("", h("label", { class: "check" }, enabledBox, " Enabled")));
     modal(`${r ? "Edit" : "Add"} ${direction} security rule`, form, r ? "Save" : "Add", async () => {
         const rule = { name: name.value.trim(), priority: Number(priority.value), direction, action: action.value, protocol: protocol.value,
             iface: iface.value, description: description.value.trim(), source: src.value(), sourcePorts: sourcePorts.value.trim() || "*",
-            destination: dst.value(), destinationPorts: ports.value.trim() || "*", enabled: enabledBox.checked };
+            destination: dst.value(), destinationPorts: ports.value.trim() || "*", enabled: enabledBox.checked, log: logSel.value };
         let result;
         try { result = await SYS.firewallRules({ op: "save", old: r?.name, rule }) }
         catch (e) {

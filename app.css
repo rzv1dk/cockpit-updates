@@ -446,6 +446,8 @@ h3.minor { font-size: 13px; margin: 4px 0 8px; }
 }
 .fw-actions > .btn { width: 100%; justify-content: center; padding: 0; }
 @media (max-width: 1100px) { .fw-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-ul.foreign { margin: 0 0 8px; padding-left: 18px; font-size: 12px; }
+.foreign td.mono { font-size: 12px; white-space: normal; word-break: break-word; }
+.fw-toolbar { flex-wrap: nowrap; align-items: center; }
+.fw-toolbar input[type=search] { width: 200px; flex: 0 1 200px; min-width: 120px; }
 .nsg-form .seg { align-self: flex-start; }
 .fw-import-preview .ports-table { max-height: 260px; display: block; overflow: auto; }

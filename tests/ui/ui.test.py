@@ -93,7 +93,7 @@ const FW = {installed: true, canInstall: true, firewalld: false, active: true, c
             rule("Deny-Bad-Host", 120, "inbound", "deny", "*", "any", {kind: "ip", addresses: ["198.51.100.7", "203.0.113.0/24"]}),
             rule("Block-SMTP", 200, "outbound", "deny", "25", "tcp", {kind: "any"}),
             rule("Allow-Old-App", 130, "inbound", "allow", "7000", "tcp", {kind: "any"}, {enabled: false})],
-    foreign: [{spec: "allow OpenSSH", comment: ""}],
+    foreign: [{spec: "route allow in on wg0 out on eth0", comment: "", route: true}],
     ports: [{port: 22, proto: "tcp", process: "sshd", addresses: ["all"], allowed: "anywhere"},
             {port: 8096, proto: "tcp", process: "EmbyServer", addresses: ["all"], allowed: null},
             {port: 9090, proto: "tcp", process: "systemd", addresses: ["all"], allowed: "some"}],
@@ -344,6 +344,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".fw-table tr.default-rule").count() == 4 and page.locator(".fw-table >> text=DenyAllInBound").count() == 1
         assert page.locator(".fw-table tr:has-text('Deny-Bad-Host') >> text=+1").count() == 1
         assert page.locator(".ports-table tr:has-text('EmbyServer') >> text=Blocked").count() == 1
+        tops = page.locator(".fw-toolbar > :not(.spacer)").evaluate_all("els => els.map(e => Math.round(e.getBoundingClientRect().top))")
+        assert max(tops) - min(tops) < 8, f"the rules toolbar is one row: {tops}"
         for column in (1, 2, 3):
             rights = page.locator(f".fw-table tbody tr:not(.default-rule) .fw-actions > :nth-child({column})").evaluate_all(
                 "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
@@ -352,9 +354,9 @@ with tempfile.TemporaryDirectory() as folder:
             const td = b.closest('td'), c = td.getBoundingClientRect(), r = b.getBoundingClientRect(), pad = parseFloat(getComputedStyle(td).paddingLeft); return r.left < c.left + pad - 1 || r.right > c.right + 1 }).length""")
         assert clipped == 0, f"{clipped} firewall buttons stick out of their cell"
         shots(page, "firewall", ready=".fw-table", reload=False)
-        page.click(".seg button:has-text('Outbound security rules')")
+        page.click(".fw-toolbar .seg button:has-text('Outbound')")
         assert page.locator(".fw-table tbody tr:not(.default-rule)").count() == 1 and page.locator(".fw-table >> text=AllowAllOutBound").count() == 1
-        page.click(".seg button:has-text('Inbound security rules')")
+        page.click(".fw-toolbar .seg button:has-text('Inbound')")
         page.click(".ports-table tr:has-text('EmbyServer') button:text-is('Add inbound rule')")
         page.wait_for_selector(".modal input[aria-label='Destination port ranges']", timeout=10000)
         assert page.input_value(".modal input[aria-label='Destination port ranges']") == "8096" and page.input_value(".modal input[aria-label='Priority']") == "140"

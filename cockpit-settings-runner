@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -2893,6 +2893,10 @@ def ufw_rule_parse(line):
     while words[:1] == ["on"] and len(words) > 1:
         rule["iface"] = words[1]
         words = words[2:]
+        if words[:1] in (["in"], ["out"]):  # a routed rule: "in on X out on Y"
+            words = words[1:]
+    if words[:1] in (["log"], ["log-all"]):
+        rule["log"] = words.pop(0)
     if "comment" in words:
         at = words.index("comment")
         rule["comment"] = " ".join(words[at + 1:])
@@ -3322,8 +3326,12 @@ def nsg_rule_clean(request, rules, old_name=None):
     clash = next((r for r in rules if r["direction"] == direction and r["priority"] == priority and r["name"] != old_name), None)
     if clash:
         raise RuntimeError(f"Priority {priority} is already used by {clash['name']}. Each {direction} rule needs its own.")
-    if request.get("action") not in ("allow", "deny"):
-        raise RuntimeError("Choose Allow or Deny.")
+    if request.get("action") not in ("allow", "deny", "reject", "limit"):
+        raise RuntimeError("Choose Allow, Deny, Reject or Limit.")
+    if request.get("action") == "limit" and direction != "inbound":
+        raise RuntimeError("Limit (rate-limited allow) is for inbound rules only.")
+    if request.get("log", "") not in ("", "log", "log-all"):
+        raise RuntimeError("Choose how much to log from the list.")
     if request.get("protocol", "any") not in ("any", "tcp", "udp"):
         raise RuntimeError("Choose Any, TCP or UDP.")
     iface = request.get("iface") or ""
@@ -3337,7 +3345,7 @@ def nsg_rule_clean(request, rules, old_name=None):
             "source": nsg_endpoint(request.get("source"), "Source"), "sourcePorts": nsg_ports(request.get("sourcePorts"), "Source ports"),
             "destination": nsg_endpoint(request.get("destination"), "Destination"),
             "destinationPorts": nsg_ports(request.get("destinationPorts"), "Destination ports"),
-            "enabled": request.get("enabled", True) is not False}
+            "enabled": request.get("enabled", True) is not False, "log": request.get("log", "")}
     if len(nsg_expand(rule)) > 60:
         raise RuntimeError("This rule would become more than 60 ufw rules. Use fewer addresses or a CIDR range.")
     return rule
@@ -3364,6 +3372,8 @@ def nsg_expand(rule):
                 argv = [rule["action"], "in" if rule["direction"] == "inbound" else "out"]
                 if rule["iface"]:
                     argv += ["on", rule["iface"]]
+                if rule.get("log"):
+                    argv.append(rule["log"])  # ufw wants it after "on IFACE"
                 argv += ["from", src] + (["port", sport] if sport else []) + ["to", dst] + (["port", dport] if dport else [])
                 if proto != "any":
                     argv += ["proto", proto]
@@ -3384,7 +3394,7 @@ def nsg_lockout(rules, defaults, port):
                       and nsg_matches_port(r, port) and r["sourcePorts"] == "*"),
                      key=lambda r: r["priority"])
     for rule in inbound:
-        if rule["action"] == "allow":
+        if rule["action"] in ("allow", "limit"):
             return False
         if rule["source"]["kind"] == "any" and not rule["iface"]:
             return True  # a deny for everyone comes first
@@ -3402,29 +3412,63 @@ def foreign_rules():
     return rules
 
 
-def nsg_apply(new_rules, previous_rules):
-    """Make ufw's rules match: ours first in priority order (inbound and outbound), then the other rules, as they were."""
-    added = [l[4:] for l in tool(["ufw", "show", "added"], timeout=30).stdout.splitlines() if l.startswith("ufw ")]
-    others = [spec for spec in added if f"comment '{NSG_TAG}" not in spec and f"comment {NSG_TAG}" not in spec]
-    def strip_comment(spec):
-        words = shlex.split(spec)
-        return words[:words.index("comment")] if "comment" in words else words
-    for spec in reversed(added):
-        ufw("--force", "delete", *strip_comment(spec))
+def ufw_key(line):
+    """A ufw rule in a form that compares equal however ufw wrote it ("allow 22/tcp" or the full syntax)."""
+    rule = ufw_rule_parse(line if line.startswith("ufw ") else "ufw " + line)
+    if not rule:
+        return line
+    return tuple(rule[k] for k in ("route", "action", "direction", "iface", "proto", "port", "app", "from", "fromPort",
+                                   "fromApp", "to", "comment", "log"))
+
+
+def is_nsg(spec):
+    key = ufw_key(spec)
+    return isinstance(key, tuple) and str(key[11]).startswith(NSG_TAG)
+
+
+def ufw_added():
+    return [l[4:] for l in tool(["ufw", "show", "added"], timeout=30).stdout.splitlines() if l.startswith("ufw ")]
+
+
+def ufw_delete_spec(spec):
+    words = shlex.split(spec)
+    words = words[:words.index("comment")] if "comment" in words else words
+    if words[:1] == ["route"]:
+        ufw("--force", "route", "delete", *words[1:])
+    else:
+        ufw("--force", "delete", *words)
+
+
+def nsg_apply(new_rules, previous_rules=None, keep_others=None):
+    """Make ufw's rules match: ours first in priority order (inbound, then outbound), then the other rules as they were.
+    Only the rules from the first difference on are removed and added again, so small changes are quick."""
+    current = ufw_added()
+    others = keep_others if keep_others is not None else [spec for spec in current if not is_nsg(spec)]
     ordered = sorted((r for r in new_rules if r.get("enabled", True) is not False),  # a disabled rule is kept, not applied
                      key=lambda r: (r["direction"] != "inbound", r["priority"]))
+    desired = [describe_rule(argv) for rule in ordered for argv in nsg_expand(rule)] + others
+    have, want = [ufw_key(x) for x in current], [ufw_key(x) for x in desired]
+    same = 0
+    while same < min(len(have), len(want)) and have[same] == want[same]:
+        same += 1
+    removed = current[same:]
     try:
-        for rule in ordered:
-            for argv in nsg_expand(rule):
-                ufw(*argv)
-        for spec in others:
-            ufw(*shlex.split(spec))
+        for spec in reversed(removed):
+            ufw_delete_spec(spec)
+        for spec in desired[same:]:
+            out = ufw(*shlex.split(spec))
+            if "Skipping" in out:
+                raise RuntimeError(f"ufw already has a rule like: {spec}")
     except RuntimeError as error:
-        for spec in [l[4:] for l in tool(["ufw", "show", "added"], timeout=30).stdout.splitlines() if l.startswith("ufw ")]:
-            tool(["ufw", "--force", "delete", *strip_comment(spec)])
-        for spec in added:
+        for spec in reversed(ufw_added()[same:]):
+            try:
+                ufw_delete_spec(spec)
+            except RuntimeError:
+                pass
+        for spec in removed:
             tool(["ufw", *shlex.split(spec)])
         raise RuntimeError(f"ufw refused a rule, so the previous rules were put back: {error}") from None
+    return {"removed": len(removed), "added": len(desired) - same}
 
 
 def nsg_change(request):
@@ -3434,7 +3478,7 @@ def nsg_change(request):
     data = nsg_data()
     rules = data["rules"]
     op = request.get("op")
-    summary = ""
+    summary, keep_others = "", None
     if op == "save":
         old = request.get("old")
         if old and not any(r["name"] == old for r in rules):
@@ -3450,37 +3494,54 @@ def nsg_change(request):
         summary = f"deleted rule {name}"
     elif op == "import":
         new, used = list(rules), {r["name"] for r in rules}
+        converted = []
         for f in foreign_rules():
-            if f["route"] or f["app"] or f["fromApp"]:
+            if f["route"] or f["fromApp"]:
                 continue
+            groups = [(f["port"], f["proto"])]
+            if f["app"]:  # an application profile: its ports, one rule per protocol
+                ports = {}
+                for entry in app_ports(f["app"]):
+                    port, _, proto = entry.partition("/")
+                    ports.setdefault(proto or "any", []).append(port.replace(":", "-"))
+                if not ports:
+                    continue
+                groups = [(",".join(p), proto) for proto, p in ports.items()]
             direction = "inbound" if f["direction"] == "in" else "outbound"
-            parts = [("Deny" if f["action"] in ("deny", "reject") else "Allow"), (f["port"] or "Any").replace(":", "-").replace(",", "_")]
-            parts += [f["proto"]] if f["proto"] != "any" else []
+            parts = [f["action"].capitalize(), f["app"] or (f["port"] or "Any").replace(":", "-").replace(",", "_")]
+            parts += [f["proto"]] if f["proto"] != "any" and not f["app"] else []
             parts += [f"from-{f['from']}"] if f["from"] != "any" else []
             parts += [f"on-{f['iface']}"] if f["iface"] else []
             base = re.sub(r"[^A-Za-z0-9_.-]", "_", f["comment"] or "-".join(parts)).strip("-._")[:70] or "Imported"
-            name, n = base if NSG_NAME_RE.fullmatch(base) else "imported", 2
-            while name in used:
-                name, n = f"{base}-{n}", n + 1
-            used.add(name)
-            taken = [r["priority"] for r in new if r["direction"] == direction]
-            priority = max(taken + [90]) + 10
-            if priority > 4096:
-                raise RuntimeError("There are no free priorities left for imported rules.")
-            new.append(nsg_rule_clean({
-                "name": name, "priority": priority, "direction": direction, "action": "deny" if f["action"] in ("deny", "reject") else "allow",
-                "protocol": f["proto"], "iface": f["iface"], "description": f"Imported: ufw {f['spec']}"[:140],
-                "source": {"kind": "any"} if f["from"] == "any" else {"kind": "ip", "addresses": [f["from"]]},
-                "sourcePorts": (f["fromPort"] or "*").replace(":", "-"),
-                "destination": {"kind": "any"} if f["to"] == "any" else {"kind": "ip", "addresses": [f["to"]]},
-                "destinationPorts": (f["port"] or "*").replace(":", "-")}, new))
-        summary = f"imported {len(new) - len(rules)} ufw rules"
-        added = [l[4:] for l in tool(["ufw", "show", "added"], timeout=30).stdout.splitlines() if l.startswith("ufw ")]
-        for spec in added:  # the imported rules now come from the security rules
-            rule = ufw_rule_parse("ufw " + spec)
-            if rule and not rule["comment"].startswith(NSG_TAG) and not (rule["route"] or rule["app"] or rule["fromApp"]):
-                words = shlex.split(spec)
-                ufw("--force", "delete", *(words[:words.index("comment")] if "comment" in words else words))
+            for port, proto in groups:
+                name, n = base if NSG_NAME_RE.fullmatch(base) else "Imported", 2
+                if len(groups) > 1:
+                    name = f"{name}-{proto}"
+                stem = name
+                while name in used:
+                    name, n = f"{stem}-{n}", n + 1
+                used.add(name)
+                taken = [r["priority"] for r in new if r["direction"] == direction]
+                priority = max(taken + [90]) + 10
+                if priority > 4096:
+                    raise RuntimeError("There are no free priorities left for imported rules.")
+                new.append(nsg_rule_clean({
+                    "name": name, "priority": priority, "direction": direction, "action": f["action"], "log": f["log"],
+                    "protocol": proto, "iface": f["iface"], "description": f"Imported: ufw {f['spec']}"[:140],
+                    "source": {"kind": "any"} if f["from"] == "any" else {"kind": "ip", "addresses": [f["from"]]},
+                    "sourcePorts": (f["fromPort"] or "*").replace(":", "-"),
+                    "destination": {"kind": "any"} if f["to"] == "any" else {"kind": "ip", "addresses": [f["to"]]},
+                    "destinationPorts": (port or "*").replace(":", "-")}, new))
+            converted.append(f["spec"])
+        summary = f"imported {len(converted)} ufw rules as {len(new) - len(rules)} security rules"
+        keep_others = [spec for spec in ufw_added() if spec not in converted and not is_nsg(spec)]
+    elif op == "delete-other":
+        spec = request.get("spec")
+        if spec not in ufw_added() or is_nsg(spec):
+            raise RuntimeError("That ufw rule has changed or been removed. Reload the list.")
+        ufw_delete_spec(spec)
+        log_change(f"deleted ufw rule {spec}", f"ufw delete {spec}", "Firewall")
+        return {"changed": f"deleted ufw {spec}"}
     elif op == "toggle":
         name, enabled = request.get("name"), request.get("enabled") is True
         if not any(r["name"] == name for r in rules):
@@ -3512,13 +3573,13 @@ def nsg_change(request):
             and not port_allowed([] if op == "import" else status["foreign"], status["cockpitPort"], "tcp"):
         raise RuntimeError(f"LOCKOUT: After this change no inbound rule allows Cockpit's port {status['cockpitPort']}, so this page "
                            "and Cockpit would be cut off once your current connection ends.")
-    nsg_apply(new, rules)
+    applied = nsg_apply(new, rules, keep_others if op == "import" else None)
     data["rules"] = new
     save_nsg(data)
     log_change(summary, area="Firewall", details="\n".join("ufw " + describe_rule(a) for r in sorted(new, key=lambda r: (r["direction"], r["priority"]))
                                                             if r.get("enabled", True) is not False
                                                 for a in nsg_expand(r)) or "No security rules.")
-    return {"changed": summary}
+    return {"changed": summary, "applied": applied}
 
 
 def main(args):
