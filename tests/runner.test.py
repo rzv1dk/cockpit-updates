@@ -384,38 +384,3 @@ assert "ExecStart=/usr/bin/systemctl --user -M tester@ start podman-auto-update.
 text = m.hook_unit_text("z", {"kind": "task", "description": "Trim", "task": "timer:fstrim.timer"}, None)
 assert "ExecStart=/usr/bin/systemctl start fstrim.service" in text
 print("Webhook binding, link and unit tests passed.")
-
-# Firewall: ufw rules read back, security rules expanded into ufw commands, and the lockout check.
-rule = m.ufw_rule_parse("ufw allow in on eth0 from 10.0.0.0/8 port 1000:2000 to any port 9090 proto tcp comment 'nsg:Web'")
-assert (rule["action"], rule["iface"], rule["from"], rule["fromPort"], rule["port"], rule["proto"], rule["comment"]) == \
-    ("allow", "eth0", "10.0.0.0/8", "1000:2000", "9090", "tcp", "nsg:Web"), rule
-assert m.ufw_rule_parse("ufw allow 22/tcp")["port"] == "22" and m.ufw_rule_parse("ufw allow OpenSSH")["app"] == "OpenSSH"
-assert m.ufw_rule_parse("ufw route allow in on wg0 out on eth0")["route"] and m.ufw_rule_parse("echo hi") is None
-m.ufw_defaults = lambda: {"incoming": "deny", "outgoing": "allow", "routed": "deny", "ipv6": True, "logging": "low"}
-m.local_networks = lambda: ["192.0.2.0/24"]
-web = {"name": "Web", "priority": 100, "direction": "inbound", "action": "allow", "protocol": "any", "iface": "", "enabled": True,
-       "source": {"kind": "tag", "tag": "Tailscale"}, "sourcePorts": "*", "destination": {"kind": "ip", "addresses": ["192.0.2.10"]},
-       "destinationPorts": "80,8000-8100"}
-commands = m.nsg_expand(web) if Path("/proc/sys/net/ipv6").exists() else []
-if commands:
-    assert commands == [["allow", "in", "from", "100.64.0.0/10", "to", "192.0.2.10", "port", "80,8000:8100", "proto", "tcp", "comment", "nsg:Web"],
-                        ["allow", "in", "from", "100.64.0.0/10", "to", "192.0.2.10", "port", "80,8000:8100", "proto", "udp", "comment", "nsg:Web"]], commands
-rules = [{"name": "SSH", "priority": 100, "direction": "inbound", "action": "allow", "protocol": "tcp", "iface": "",
-          "source": {"kind": "any"}, "sourcePorts": "*", "destination": {"kind": "any"}, "destinationPorts": "22"}]
-d = m.ufw_defaults()
-assert m.nsg_lockout(rules, d, 9090), "default deny with no Cockpit rule locks out"
-cockpit = {**rules[0], "name": "Cockpit", "priority": 200, "destinationPorts": "9090", "source": {"kind": "tag", "tag": "Tailscale"}}
-assert not m.nsg_lockout(rules + [cockpit], d, 9090)
-assert m.nsg_lockout(rules + [{**cockpit, "enabled": False}], d, 9090), "a disabled rule doesn't count"
-deny_all = {**rules[0], "name": "DenyAll", "priority": 150, "action": "deny", "protocol": "any", "destinationPorts": "*"}
-assert m.nsg_lockout(rules + [deny_all, cockpit], d, 9090), "a deny for everyone before the allow locks out"
-assert not m.nsg_lockout([], {**d, "incoming": "allow"}, 9090)
-for bad in ({"destinationPorts": "70000"}, {"destinationPorts": "90-80"}, {"priority": 99}, {"name": "bad name"},
-            {"source": {"kind": "tag", "tag": "Internet"}}, {"action": "maybe"}):
-    try:
-        m.nsg_rule_clean({**rules[0], "name": "X", "priority": 300, **bad}, rules)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError(f"{bad} should be refused")
-print("Firewall rule parsing, expansion and lockout tests passed.")

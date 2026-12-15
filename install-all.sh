@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update the Cockpit plugins from their latest GitHub releases:
-# Media Manager, Storage Console, Cloud Sync, Settings and Tailscale. Running it again updates
+# Media Manager, Storage Console, Cloud Sync, Settings and Network Console (with Tailscale). Running it again updates
 # whatever is out of date; settings, jobs, media and logs are never touched.
 #
 #   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user NAME
@@ -8,8 +8,8 @@
 # --user NAME   the Cockpit account you sign in with (default: the sudo user). Cloud Sync
 #               and Settings are installed for this account; Media Manager's background
 #               services run as it.
-# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,settings,tailscale
-#               (settings was called system before it was renamed; that name still works)
+# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,settings,network
+#               (old names still work: system for settings, tailscale for network)
 # --skip LIST   all except these
 # --no-deps     don't install packages with apt (Cockpit, Python, ffmpeg and so on)
 # --remove LIST remove these plugins instead (see "Removing" below); settings and data stay
@@ -21,7 +21,7 @@
 set -eu
 
 OWNER="rzv1dk"
-ALL="media-manager storage-console cloud-sync settings tailscale"
+ALL="media-manager storage-console cloud-sync settings network"
 user="${SUDO_USER:-}" only="" skip="" deps=1 remove=""
 # Test hooks only: read releases from a local folder and install under a prefix.
 RELEASES="${INSTALL_ALL_TEST_RELEASES:-}"
@@ -58,8 +58,8 @@ if [ -n "$remove" ]; then
     [ -z "$only$skip" ] || die "--remove can't be combined with --only or --skip"
     only=$remove
 fi
-# Settings was called System before it was renamed; accept the old name.
-renamed() { printf '%s' "$1" | tr ',' '\n' | sed 's/^system$/settings/' | tr '\n' ',' | sed 's/,$//'; }
+# Settings was called System, and Network Console was Tailscale, before they were renamed; accept the old names.
+renamed() { printf '%s' "$1" | tr ',' '\n' | sed 's/^system$/settings/; s/^tailscale$/network/' | tr '\n' ',' | sed 's/,$//'; }
 only=$(renamed "$only") skip=$(renamed "$skip")
 for name in $(printf '%s' "$only,$skip" | tr ',' ' '); do
     case " $ALL " in *" $name "*) ;; *) die "unknown plugin: $name (choose from: $ALL)" ;; esac
@@ -182,10 +182,31 @@ do_settings() {
     finish_settings "$TMP/cockpit-settings/x/cockpit-settings"
 }
 
-do_tailscale() {
+do_network() {
     tag=$1
-    per_user_archive cockpit-tailscale "$tag" "cockpit-tailscale-$tag.tar.gz" cockpit-tailscale || return
-    user_install "$TMP/cockpit-tailscale/x/cockpit-tailscale" tailscale
+    per_user_archive cockpit-network "$tag" "cockpit-network-$tag.tar.gz" cockpit-network || return
+    finish_network "$TMP/cockpit-network/x/cockpit-network"
+}
+
+# Network Console grew out of the Tailscale plugin: it replaces that page and installs its root helper.
+finish_network() {
+    stage=$1
+    [ -f "$stage/cockpit-network-runner" ] || { say "  cockpit-network-runner is missing"; return 1; }
+    mv "$stage/cockpit-network-runner" "$TMP/network-runner" || return 1
+    user_install "$stage" cockpit-network || return 1
+    install -d -m 0755 "$ROOT/usr/local/sbin" || return 1
+    install -m 0755 "$TMP/network-runner" "$ROOT/usr/local/sbin/cockpit-network-runner.new" || return 1
+    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-network-runner.new" || return 1; fi
+    mv "$ROOT/usr/local/sbin/cockpit-network-runner.new" "$ROOT/usr/local/sbin/cockpit-network-runner" || return 1
+    delete_from_account tailscale || return 1
+    forget_override tailscale
+    if [ -z "$ROOT" ]; then
+        if out=$("$ROOT/usr/local/sbin/cockpit-network-runner" migrate 2>&1); then
+            printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  moved over from Settings: $out"
+        else
+            say "  could not move Settings' firewall rules or web ports over: $out"; return 1
+        fi
+    fi
 }
 
 finish_settings() {
@@ -258,7 +279,7 @@ source_version() { # plugin source-folder
 }
 
 package_id() {
-    case "$1" in media-manager) echo disk-usage ;; settings) echo cockpit-settings ;; *) echo "$1" ;; esac
+    case "$1" in media-manager) echo disk-usage ;; settings) echo cockpit-settings ;; network) echo cockpit-network ;; *) echo "$1" ;; esac
 }
 
 # Which folder Cockpit loads each package from for this account ("name path" lines).
@@ -352,9 +373,10 @@ from_source() { # plugin source-folder version
         settings)
             stage_files "$2" "$TMP/settings-stage" app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
             finish_settings "$TMP/settings-stage" ;;
-        tailscale)
-            stage_files "$2" "$TMP/tailscale-stage" app.js ts.js app.css index.html manifest.json README.md VERSION LICENSE || return 1
-            user_install "$TMP/tailscale-stage" tailscale ;;
+        network)
+            stage_files "$2" "$TMP/network-stage" ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
+                README.md VERSION LICENSE cockpit-network-runner || return 1
+            finish_network "$TMP/network-stage" ;;
     esac
 }
 
@@ -405,10 +427,14 @@ remove_plugin() { # plugin
             delete_from_account cloud-sync || return 1
             forget_override cloud-sync
             say "  Cloud Sync's jobs, schedules, credentials and job runner are kept, so scheduled jobs keep running." ;;
-        tailscale)
+        network)
+            delete_from_account cockpit-network || return 1
             delete_from_account tailscale || return 1
+            path="$ROOT/usr/local/sbin/cockpit-network-runner"
+            if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
+            forget_override cockpit-network
             forget_override tailscale
-            say "  Tailscale itself keeps running, with its login and settings unchanged." ;;
+            say "  The firewall, port forwarding, proxies and Tailscale keep running as they are; their settings are kept in /etc/cockpit-network." ;;
         settings)
             delete_from_account cockpit-settings || return 1
             delete_from_account cockpit-system || return 1
@@ -486,7 +512,7 @@ run_all() {
             storage-console) step=do_storage_console ;;
             cloud-sync) step=do_cloud_sync ;;
             settings) step=do_settings ;;
-            tailscale) step=do_tailscale ;;
+            network) step=do_network ;;
         esac
         status=2
         if [ "$use" = release ]; then
