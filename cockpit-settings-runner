@@ -30,7 +30,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -541,7 +541,7 @@ def read_log(ident):
     if not RUN_ID.fullmatch(ident):
         raise RuntimeError("Invalid log ID.")
     p = LOGS / (ident + ".log")
-    for other in (NETWORK_LOGS, SCHEDULED_TASKS_LOGS, WEBHOOKS_LOGS):
+    for other in PLUGIN_LOGS:
         if not p.exists() and not p.is_symlink():
             p = other / (ident + ".log")
     if p.is_symlink() or not p.is_file():
@@ -1211,6 +1211,10 @@ SCHEDULED_TASKS_RUNNER = "/usr/local/sbin/cockpit-scheduled-tasks-runner"
 SCHEDULED_TASKS_LOGS = Path("/var/log/cockpit-scheduled-tasks")  # its change records, shown in Logs too
 WEBHOOKS_RUNNER = "/usr/local/sbin/cockpit-webhooks-runner"  # webhooks are in their own plugin, Webhooks
 WEBHOOKS_LOGS = Path("/var/log/cockpit-webhooks")
+# Every plugin's change records, shown together in Logs under the plugin's name.
+PLUGIN_LOGS = {NETWORK_LOGS: "Network", SCHEDULED_TASKS_LOGS: "Scheduled Tasks", WEBHOOKS_LOGS: "Webhooks",
+               Path("/var/log/cockpit-storage-console"): "Storage Console", Path("/var/log/cockpit-cloud-sync"): "Cloud Sync",
+               Path("/var/log/cockpit-media-manager"): "Media Manager"}
 
 
 def tool(argv, text=None, timeout=30):
@@ -1252,7 +1256,8 @@ def hook_calls():
 
 LOG_SOURCES = ("changes", "system", "firewall", "signins", "packages", "tasks")
 LOG_LEVELS = {"error": 3, "warning": 4, "info": 6}
-TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-settings-*", "cockpit-scheduled-tasks-*", "cockpit-webhooks*", "cloud-sync*")
+TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-settings-*", "cockpit-scheduled-tasks-*", "cockpit-webhooks*",
+                   "cockpit-cloud-sync*", "cloud-sync*", "cockpit-notify*")
 
 
 def journal_json(args, limit):
@@ -1325,8 +1330,8 @@ def logs_feed(hours, level):
     keep = lambda entry: LOG_LEVELS[entry["level"]] <= LOG_LEVELS[level]
     entries = []
     # Changes made in Settings and in Network
-    records = sorted([*LOGS.glob("*.json"), *NETWORK_LOGS.glob("*.json"), *SCHEDULED_TASKS_LOGS.glob("*.json"), *WEBHOOKS_LOGS.glob("*.json")],
-                     key=lambda p: p.name, reverse=True)[:600]
+    records = sorted([*LOGS.glob("*.json"), *(p for folder in PLUGIN_LOGS for p in folder.glob("*.json"))],
+                     key=lambda p: p.name, reverse=True)[:900]
     for p in records:
         if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
             continue
@@ -1339,7 +1344,7 @@ def logs_feed(hours, level):
             break
         status = record.get("status")
         entries.append({"at": at, "source": "changes", "level": "error" if status in ("failed", "interrupted") else "info",
-                        "title": {NETWORK_LOGS: "Network · ", SCHEDULED_TASKS_LOGS: "Scheduled Tasks · ", WEBHOOKS_LOGS: "Webhooks · "}.get(p.parent, "") + record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
+                        "title": (f"{PLUGIN_LOGS[p.parent]} · " if p.parent in PLUGIN_LOGS else "") + record.get("action", ""), "message": " · ".join(filter(None, [status, f"by {record['user']}" if record.get("user") else "",
                                                                                          record.get("error", "")])),
                         "ref": {k: record.get(k) for k in ("id", "action", "status", "started", "finished", "user", "error")}})
     if has_systemd():
@@ -1384,8 +1389,9 @@ def logs_feed(hours, level):
             failed = e.get("JOB_RESULT") == "failed" or "Failed with result" in message
             if e.get("JOB_RESULT") == "done" and not message.startswith("Finished"):
                 continue
-            kind = "Webhook" if unit.startswith("cockpit-hook-") else "Task"
-            name = re.sub(r"^cockpit-(task|hook)-|\.service$", "", unit)
+            kind = ("Webhook" if unit.startswith("cockpit-hook-") else "Backup job" if unit.startswith("cockpit-cloud-sync-job-")
+                    else "Media job" if unit.startswith("cockpit-media-") else "Task")
+            name = re.sub(r"^cockpit-(task|hook|cloud-sync-job|media)-|\.service$", "", unit)
             entry = {"at": e["at"], "source": "tasks", "level": "error" if failed else "info",
                      "title": f"{kind} {name} {'failed' if failed else 'finished'}", "message": message[:500], "unit": unit}
             if keep(entry) and not (not failed and "Deactivated successfully" in message):

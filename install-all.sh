@@ -58,6 +58,23 @@ if [ -n "$remove" ]; then
     [ -z "$only$skip" ] || die "--remove can't be combined with --only or --skip"
     only=$remove
 fi
+# Notifications for every plugin: cockpit-notify, root-owned. It takes over Scheduled Tasks'
+# own failure alerts the first time.
+install_notify() {
+    [ -f "$TMP/cockpit-notify" ] || return 0
+    install -m 0755 "$TMP/cockpit-notify" "$ROOT/usr/local/sbin/cockpit-notify.new" || return 1
+    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-notify.new" || return 1; fi
+    mv "$ROOT/usr/local/sbin/cockpit-notify.new" "$ROOT/usr/local/sbin/cockpit-notify" || return 1
+    rm -f "$TMP/cockpit-notify"
+    if [ -z "$ROOT" ]; then
+        if out=$("$ROOT/usr/local/sbin/cockpit-notify" migrate 2>&1); then
+            printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  notifications took over: $out"
+        else
+            say "  could not set up notifications: $out"
+        fi
+    fi
+}
+
 # Settings was called System, and Network was Tailscale, before they were renamed; accept the old names.
 renamed() { printf '%s' "$1" | tr ',' '\n' | sed 's/^system$/settings/; s/^tailscale$/network/' | tr '\n' ',' | sed 's/,$//'; }
 only=$(renamed "$only") skip=$(renamed "$skip")
@@ -280,11 +297,13 @@ finish_settings() {
     [ -f "$stage/cockpit-settings-runner" ] || { say "  cockpit-settings-runner is missing"; return 1; }
     # The interface goes in first: if that fails, the helper it talks to is unchanged.
     mv "$stage/cockpit-settings-runner" "$TMP/settings-runner" || return 1
+    if [ -f "$stage/cockpit-notify" ]; then mv "$stage/cockpit-notify" "$TMP/cockpit-notify" || return 1; fi
     user_install "$stage" cockpit-settings || return 1
     install -d -m 0755 "$ROOT/usr/local/sbin" || return 1
     install -m 0755 "$TMP/settings-runner" "$ROOT/usr/local/sbin/cockpit-settings-runner.new" || return 1
     if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-settings-runner.new" || return 1; fi
     mv "$ROOT/usr/local/sbin/cockpit-settings-runner.new" "$ROOT/usr/local/sbin/cockpit-settings-runner" || return 1
+    install_notify || return 1
     move_from_old_name
 }
 
@@ -435,21 +454,21 @@ from_source() { # plugin source-folder version
         storage-console)
             storage_console_from_source "$2" "$3" || return 1 ;;
         cloud-sync)
-            stage_files "$2" "$TMP/cloud-sync-stage" plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run || return 1
+            stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
         settings)
-            stage_files "$2" "$TMP/settings-stage" plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner || return 1
+            stage_files "$2" "$TMP/settings-stage" cockpit-kit.js plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner cockpit-notify || return 1
             finish_settings "$TMP/settings-stage" ;;
         webhooks)
-            stage_files "$2" "$TMP/webhooks-stage" plugin-update.js webhooks-system.js app.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/webhooks-stage" cockpit-kit.js plugin-update.js webhooks-system.js app.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-webhooks-runner || return 1
             finish_webhooks "$TMP/webhooks-stage" ;;
         scheduled-tasks)
-            stage_files "$2" "$TMP/scheduled-tasks-stage" plugin-update.js tasks-system.js app.js app.css index.html webhooks.html manifest.json \
+            stage_files "$2" "$TMP/scheduled-tasks-stage" cockpit-kit.js plugin-update.js tasks-system.js app.js app.css index.html webhooks.html manifest.json \
                 README.md VERSION LICENSE cockpit-scheduled-tasks-runner || return 1
             finish_scheduled_tasks "$TMP/scheduled-tasks-stage" ;;
         network)
-            stage_files "$2" "$TMP/network-stage" plugin-update.js ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/network-stage" cockpit-kit.js plugin-update.js ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-network-runner || return 1
             finish_network "$TMP/network-stage" ;;
     esac
@@ -543,14 +562,15 @@ remove_plugin() { # plugin
             delete_from_account cockpit-settings || return 1
             delete_from_account cockpit-system || return 1
             # Units left from before Scheduled Tasks took them over still run this helper: turn them off with it.
-            for unit in cockpit-settings-task-watch.timer cockpit-settings-task-watch.service cockpit-settings-webhooks.service; do
+            for unit in cockpit-settings-task-watch.timer cockpit-settings-task-watch.service cockpit-settings-webhooks.service \
+                cockpit-notify-watch.timer cockpit-notify-watch.service; do
                 if [ -e "$ROOT/etc/systemd/system/$unit" ]; then
                     if [ -z "$ROOT" ]; then systemctl disable --now "$unit" >/dev/null 2>&1 || true; fi
                     rm -f -- "$ROOT/etc/systemd/system/$unit"
                     say "  turned off $unit"
                 fi
             done
-            for path in "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/etc/cron.d/cockpit-settings" \
+            for path in "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/usr/local/sbin/cockpit-notify" "$ROOT/etc/cron.d/cockpit-settings" \
                 "$ROOT/usr/local/sbin/cockpit-system-runner" "$ROOT/etc/cron.d/cockpit-system"; do
                 if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
             done

@@ -1,0 +1,405 @@
+#!/usr/bin/python3 -I
+"""cockpit-notify: one place to send alerts for every plugin in this collection.
+
+Installed by Updates as /usr/local/sbin/cockpit-notify (root only). Settings are in
+/etc/cockpit-settings/notify.json (readable only by root): an HTTPS address such as an ntfy
+topic, an optional access token, and which kinds of event to send.
+
+Commands (JSON on standard output, errors on standard error with exit status 1):
+  status                       the settings, without the token
+  save                         new settings as JSON on standard input
+  test                         send a test message
+  send SOURCE TITLE [MESSAGE]  send one message now, if SOURCE's events are turned on
+  watch                        run by cockpit-notify-watch.timer every 10 minutes: look for
+                               failures since the last check and send one message for each
+  migrate                      take over Scheduled Tasks' own failure alerts (once)
+"""
+import datetime
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "1.0.0"
+ROOT = Path(os.environ.get("COCKPIT_NOTIFY_ROOT", "/"))
+CONFIG = ROOT / "etc/cockpit-settings/notify.json"
+STATE = ROOT / "var/lib/cockpit-settings/notify-state.json"
+LOGS = ROOT / "var/log/cockpit-settings"
+UNITS = ROOT / "etc/systemd/system"
+WATCH_UNIT = "cockpit-notify-watch"
+SELF = "/usr/local/sbin/cockpit-notify"
+OLD_TASK_ALERTS = ROOT / "etc/cockpit-scheduled-tasks/task-alerts.json"
+MARK = "# Managed by Cockpit Updates (notifications)."
+
+# Each kind of event: its label, and the systemd services whose failures it covers.
+EVENTS = {
+    "tasks": ("Scheduled Tasks", ["cockpit-task-*.service"]),
+    "webhooks": ("Webhooks", ["cockpit-hook-*.service"]),
+    "backups": ("Cloud Sync", ["cockpit-cloud-sync-job-*.service", "cloud-sync-*.service"]),
+    "media": ("Media Manager", ["cockpit-media-*.service"]),
+    "updates": ("Updates", []),       # failed package updates and release upgrades, from Updates' records
+    "storage": ("Storage Console", []),  # the host health report: pools, disks and SMART
+    "firewall": ("Network", []),      # the firewall being turned off
+}
+STORAGE_FEEDS = [ROOT / "etc/cockpit-storage-console/health-feed.conf", ROOT / "etc/storage-console/health-feed.conf"]
+UFW_CONF = ROOT / "etc/ufw/ufw.conf"
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def host():
+    return os.uname().nodename
+
+
+def read_json(path, default):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def write_private(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(mode)
+    tmp.replace(path)
+
+
+def settings():
+    data = read_json(CONFIG, {})
+    events = data.get("events") if isinstance(data.get("events"), dict) else {}
+    return {"enabled": data.get("enabled") is True, "url": str(data.get("url") or ""), "token": str(data.get("token") or ""),
+            "events": {key: events.get(key, True) is not False for key in EVENTS}}
+
+
+def public(s):
+    state = read_json(STATE, {})
+    return {"enabled": s["enabled"], "url": s["url"], "hasToken": bool(s["token"]), "events": s["events"],
+            "labels": {k: v[0] for k, v in EVENTS.items()}, "lastSent": state.get("lastSent"), "lastError": state.get("lastError"),
+            "version": VERSION}
+
+
+class HTTPSOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, url):
+        if urllib.parse.urlparse(url).scheme != "https":
+            raise RuntimeError("Refusing a non-HTTPS redirect.")
+        return super().redirect_request(req, fp, code, msg, headers, url)
+
+
+def post(s, title, message, level="error"):
+    """ntfy-style POST: the message is the body; Title, Priority and Tags are headers. Other services ignore them."""
+    if urllib.parse.urlparse(s["url"]).scheme != "https":
+        fail("The notification address must start with https://")
+    headers = {"User-Agent": f"cockpit-notify/{VERSION}", "Title": title[:200], "Content-Type": "text/plain; charset=utf-8",
+               "Tags": {"error": "warning", "warning": "warning", "info": "information_source"}.get(level, "warning"),
+               "Priority": {"error": "high", "warning": "default", "info": "low"}.get(level, "default")}
+    if s["token"]:
+        headers["Authorization"] = f"Bearer {s['token']}"
+    request = urllib.request.Request(s["url"], data=message[:4000].encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.build_opener(HTTPSOnly).open(request, timeout=20) as response:
+            response.read(4096)
+    except urllib.error.HTTPError as error:
+        fail(f"The notification service answered {error.code} {error.reason}.")
+    except (urllib.error.URLError, OSError) as error:
+        fail(f"Couldn't reach the notification service: {getattr(error, 'reason', error)}")
+
+
+def remember(**changes):
+    state = read_json(STATE, {})
+    state.update(changes)
+    write_private(STATE, state)
+    return state
+
+
+def deliver(s, title, message, level="error"):
+    try:
+        post(s, title, message, level)
+    except RuntimeError as error:
+        remember(lastError={"at": int(time.time()), "message": str(error)})
+        raise
+    remember(lastSent={"at": int(time.time()), "title": title}, lastError=None)
+
+
+def log_change(action, detail, user):
+    """A change record in Updates' Logs, like the ones its other settings write."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ident = now.strftime("%Y%m%dT%H%M%SZ") + "-" + os.urandom(4).hex()
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+        (LOGS / f"{ident}.json").write_text(json.dumps({"id": ident, "action": f"Notifications: {action}", "status": "success",
+                                                        "started": now.isoformat(), "finished": now.isoformat(), "user": user}))
+        (LOGS / f"{ident}.log").write_text(detail + "\n")
+    except OSError:
+        pass
+
+
+# ---------- the watch timer ----------
+SERVICE_TEXT = f"""{MARK}
+[Unit]
+Description=Cockpit notifications: send alerts about failures
+
+[Service]
+Type=oneshot
+ExecStart={SELF} watch
+"""
+TIMER_TEXT = f"""{MARK}
+[Unit]
+Description=Cockpit notifications: check for failures every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def systemd():
+    return (ROOT / "run/systemd/system").is_dir() and str(ROOT) == "/"
+
+
+def systemctl(*args):
+    subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=60)
+
+
+def set_timer(on):
+    service, timer = UNITS / f"{WATCH_UNIT}.service", UNITS / f"{WATCH_UNIT}.timer"
+    if on:
+        UNITS.mkdir(parents=True, exist_ok=True)
+        service.write_text(SERVICE_TEXT)
+        timer.write_text(TIMER_TEXT)
+        if systemd():
+            systemctl("daemon-reload")
+            systemctl("enable", "--now", f"{WATCH_UNIT}.timer")
+    else:
+        if systemd():
+            systemctl("disable", "--now", f"{WATCH_UNIT}.timer")
+        for path in (service, timer):
+            path.unlink(missing_ok=True)
+        if systemd():
+            systemctl("daemon-reload")
+
+
+def save(request, user):
+    current = settings()
+    if not isinstance(request, dict):
+        fail("Invalid settings.")
+    enabled = request.get("enabled") is True
+    url = str(request.get("url") or "").strip()
+    token = request.get("token")
+    token = current["token"] if token is None else str(token).strip()
+    parsed = urllib.parse.urlparse(url)
+    if enabled and (parsed.scheme != "https" or not parsed.netloc or len(url) > 500):
+        fail("Enter the address to send notifications to, starting with https:// (for example an ntfy topic).")
+    if len(token) > 500 or re.search(r"\s", token):
+        fail("The access token is one word of up to 500 characters.")
+    events = request.get("events") if isinstance(request.get("events"), dict) else {}
+    events = {key: events.get(key, current["events"][key]) is not False for key in EVENTS}
+    write_private(CONFIG, {"enabled": enabled, "url": url, "token": token, "events": events})
+    if enabled and not current["enabled"]:
+        remember(since=int(time.time()))  # nothing from before notifications were turned on
+    set_timer(enabled)
+    log_change("turned on" if enabled else "turned off" if current["enabled"] else "saved",
+               f"Send to: {url or '(none)'}\nEvents: {', '.join(EVENTS[k][0] for k, v in events.items() if v) or '(none)'}", user)
+    return public(settings())
+
+
+def test():
+    s = settings()
+    if not s["url"]:
+        fail("Save a notification address first.")
+    deliver(s, f"Test from {host()}", f"Cockpit on {host()} will send a message like this when something fails.", "info")
+    return {"sent": True}
+
+
+def send(source, title, message=""):
+    s = settings()
+    if source not in EVENTS:
+        fail(f"Unknown source {source!r}; use one of {', '.join(EVENTS)}.")
+    if not s["enabled"] or not s["url"] or not s["events"][source]:
+        return {"sent": False}
+    deliver(s, title, message or title)
+    return {"sent": True}
+
+
+def journal_failures(patterns, since):
+    """Failed runs of matching services since `since`, from the journal."""
+    args = ["journalctl", "--no-pager", "-o", "json", "-n", "2000", f"--since=@{since}",
+            "--output-fields=MESSAGE,UNIT,_SYSTEMD_UNIT,JOB_RESULT"]
+    for p in patterns:
+        args += ["-u", p]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = []
+    for line in out.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        unit = e.get("UNIT") or e.get("_SYSTEMD_UNIT") or ""
+        message = e.get("MESSAGE") if isinstance(e.get("MESSAGE"), str) else ""
+        if not any(fnmatch.fnmatch(unit, p) for p in patterns):
+            continue
+        if e.get("JOB_RESULT") == "failed" or "Failed with result" in message:
+            found.append({"unit": unit, "at": int(int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6), "message": message})
+    return found
+
+
+def unit_name(unit):
+    for prefix in ("cockpit-task-", "cockpit-hook-", "cockpit-cloud-sync-job-", "cloud-sync-", "cockpit-media-"):
+        if unit.startswith(prefix):
+            return re.sub(r"\.service$", "", unit[len(prefix):])
+    return unit
+
+
+def update_failures(since):
+    found = []
+    for p in sorted(LOGS.glob("*.json")) if LOGS.is_dir() else []:
+        record = read_json(p, {})
+        try:
+            at = int(datetime.datetime.fromisoformat(record["started"]).timestamp())
+        except (KeyError, ValueError, TypeError):
+            continue
+        if at > since and record.get("status") in ("failed", "interrupted") and not str(record.get("action", "")).startswith("Notifications"):
+            found.append({"at": at, "title": str(record.get("action", "An update"))[:120], "error": str(record.get("error", ""))[:300]})
+    return found
+
+
+def storage_problems():
+    for conf in STORAGE_FEEDS:
+        try:
+            lines = [l.strip() for l in conf.read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        except OSError:
+            continue
+        if not lines or not lines[0].startswith("/"):
+            continue
+        path = Path(lines[0])
+        data = read_json(ROOT / str(path).lstrip("/"), {})
+        if data.get("version") != 1:
+            return []
+        problems = []
+        for pool in data.get("pools", []):
+            if pool.get("state") != "ONLINE":
+                problems.append(f"Pool {pool.get('name')} is {pool.get('state')}")
+            for disk in pool.get("disks", []):
+                if disk.get("state") not in (None, "ONLINE"):
+                    problems.append(f"Disk {disk.get('name')} in {pool.get('name')} is {disk.get('state')}")
+                if (disk.get("smart") or {}).get("state") == "FAILED":
+                    problems.append(f"Disk {disk.get('name')} failed its SMART check")
+                if any(int(disk.get(k) or 0) for k in ("read_errors", "write_errors", "checksum_errors")):
+                    problems.append(f"Disk {disk.get('name')} in {pool.get('name')} has errors")
+        return problems
+    return []
+
+
+def firewall_enabled():
+    try:
+        return re.search(r"^ENABLED=(\S+)", UFW_CONF.read_text(), re.M).group(1).lower() == "yes"
+    except (OSError, AttributeError):
+        return None
+
+
+def watch():
+    s = settings()
+    if not s["enabled"] or not s["url"]:
+        return {"sent": 0}
+    state = read_json(STATE, {})
+    now = int(time.time())
+    since = max(int(state.get("since") or 0), int(state.get("checked") or 0), now - 86400)
+    messages = []
+    for key, (label, patterns) in EVENTS.items():
+        if not s["events"][key] or not patterns:
+            continue
+        seen = set()
+        for f in journal_failures(patterns, since):
+            if f["unit"] in seen:
+                continue
+            seen.add(f["unit"])
+            when = datetime.datetime.fromtimestamp(f["at"]).astimezone().strftime("%a %d %b %H:%M")
+            messages.append((f"{label}: {unit_name(f['unit'])} failed on {host()}", f"{unit_name(f['unit'])} failed at {when}. See {label} in Cockpit on {host()}."))
+    if s["events"]["updates"]:
+        for f in update_failures(since):
+            messages.append((f"Updates: {f['title']} failed on {host()}", f"{f['title']} failed. {f['error']} See Updates > Logs in Cockpit on {host()}.".strip()))
+    if s["events"]["storage"]:
+        problems = storage_problems()
+        signature = "|".join(problems)
+        if problems and signature != state.get("storage"):
+            messages.append((f"Storage problem on {host()}", "\n".join(problems[:10])))
+        state["storage"] = signature
+    if s["events"]["firewall"]:
+        on = firewall_enabled()
+        if on is False and state.get("firewall") is True:
+            messages.append((f"Firewall turned off on {host()}", f"The ufw firewall on {host()} is no longer enabled. See Network > Firewall in Cockpit."))
+        if on is not None:
+            state["firewall"] = on
+    state["checked"] = now
+    write_private(STATE, state)
+    sent = 0
+    for title, message in messages[:20]:  # a flood is cut short; the rest are in each plugin's Logs
+        deliver(s, title, message)
+        sent += 1
+    return {"sent": sent}
+
+
+def migrate():
+    """Take over Scheduled Tasks' own failure alerts, once, when no notifications are set up yet."""
+    done = []
+    old = read_json(OLD_TASK_ALERTS, {})
+    if not CONFIG.exists() and old.get("enabled") is True and old.get("url"):
+        events = {key: key == "tasks" for key in EVENTS}
+        write_private(CONFIG, {"enabled": True, "url": old["url"], "token": old.get("token") or "", "events": events})
+        remember(since=int(time.time()))
+        set_timer(True)
+        done.append("Scheduled Tasks' failure alerts")
+    elif settings()["enabled"]:
+        set_timer(True)  # rewrite the units in case they changed
+    return {"done": done}
+
+
+def main(args):
+    user = os.environ.get("COCKPIT_NOTIFY_USER") or os.environ.get("SUDO_USER") or ""
+    if args == ["status"]:
+        return public(settings())
+    if args == ["save"]:
+        try:
+            request = json.loads(sys.stdin.read(65536) or "{}")
+        except ValueError:
+            fail("Invalid settings.")
+        return save(request, user)
+    if args == ["test"]:
+        return test()
+    if args == ["watch"]:
+        return watch()
+    if args == ["migrate"]:
+        return migrate()
+    if args == ["version"]:
+        return {"version": VERSION}
+    if len(args) in (3, 4) and args[0] == "send":
+        return send(args[1], args[2][:200], args[3][:4000] if len(args) == 4 else "")
+    fail("Usage: cockpit-notify status|save|test|watch|migrate|version|send SOURCE TITLE [MESSAGE]")
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0 and str(ROOT) == "/":
+        print("cockpit-notify must run as root.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        print(json.dumps(main(sys.argv[1:])))
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.9.0";
+const VERSION = "0.10.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -99,7 +99,7 @@ async function refresh() {
     if (state.admin !== true) { render(); return }
     try {
         state.data = await SYS.status(); state.error = "";
-        if (state.page === "settings" && state.data.version === VERSION) loadWebRedirect();
+        if (state.page === "settings" && !state.notify && !state.notifyBusy) void loadNotify();
         const marker = (state.data.history || []).find(r => ["update", "upgrade", "scheduled", "preflight", "release"].includes(r.action));
         const signature = marker ? `${marker.id}:${marker.status}` : "";
         if (!state.data.running && state.data.version === VERSION) {
@@ -467,10 +467,55 @@ function webAccessPanel() {
         h("div", { class: "toolbar" }, button("Open Port forwarding", () => openNetwork("forwarding"))));
 }
 
+/* ---------- Notifications: one alert address for every plugin ---------- */
+async function loadNotify() {
+    try { state.notify = await SYS.notifyStatus(); state.notifyError = "" }
+    catch (e) { state.notify = null; state.notifyError = /No such file|not-found/.test(e.message) ? "missing" : e.message }
+    render();
+}
+function notifyPanel() {
+    const n = state.notify;
+    if (state.notifyError === "missing") return panel("Notifications", h("p", {}, "The notification helper isn't installed yet. Update Updates in ",
+        h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"), " to add it."));
+    if (!n) return panel("Notifications", state.notifyError ? banner("bad", state.notifyError) : h("p", {}, "Loading…"));
+    const enabled = h("input", { type: "checkbox", checked: n.enabled });
+    const url = h("input", { type: "url", class: "wide", value: n.url, placeholder: "https://ntfy.sh/your-private-topic", "aria-label": "Send to" });
+    const token = h("input", { type: "password", class: "wide", placeholder: n.hasToken ? "Saved; type to replace" : "Optional", autocomplete: "off", "aria-label": "Access token" });
+    const events = Object.entries(n.labels).map(([key, label]) => h("label", { class: "check notify-event" },
+        h("input", { type: "checkbox", value: key, checked: n.events[key] }), " ", label,
+        h("span", { class: "sub" }, ` · ${{ tasks: "a scheduled task fails", webhooks: "a webhook's command fails", backups: "a backup or sync job fails",
+            media: "an encode, audio or TV Shows job fails", updates: "a package update or release upgrade fails",
+            storage: "a pool, disk or SMART check reports a problem", firewall: "the firewall is turned off" }[key] || ""}`)));
+    const settings = () => ({ enabled: enabled.checked, url: url.value.trim(), ...(token.value ? { token: token.value.trim() } : {}),
+        events: Object.fromEntries(events.map(l => { const box = l.querySelector("input"); return [box.value, box.checked] })) });
+    const save = async test => {
+        state.notifyBusy = true; render();
+        try {
+            state.notify = await SYS.notifySave({ settings: settings(), user: (await cockpit.user()).name });
+            if (test) { await SYS.notifyTest(); toast("Saved, and a test message was sent.") }
+            else toast(state.notify.enabled ? "Notifications are on." : "Notifications are off.");
+        } catch (e) { toast(e.message, true); await loadNotify() }
+        finally { state.notifyBusy = false; render() }
+    };
+    const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
+    return panel("Notifications",
+        h("p", { class: "help" }, "One place to be told when something goes wrong in any of these plugins. Messages are sent by HTTPS POST, for example to an ",
+            h("a", { href: "https://ntfy.sh", target: "_blank", rel: "noopener" }, "ntfy"), " topic, which the ntfy phone app shows as a notification. Checked every 10 minutes."),
+        h("div", { class: "form" },
+            row("", h("label", { class: "check" }, enabled, " Send notifications")),
+            row("Send to", url),
+            row("Access token", token, h("span", { class: "help" }, "Sent as a Bearer token if given. Kept readable only by root.")),
+            row("When", h("div", { class: "notify-events" }, events))),
+        n.lastError ? banner("bad", `The last message couldn't be sent: ${n.lastError.message}`) : null,
+        n.lastSent ? h("p", { class: "help" }, `Last sent: ${new Date(n.lastSent.at * 1000).toLocaleString()} · ${n.lastSent.title}`) : null,
+        h("div", { class: "toolbar" },
+            button(state.notifyBusy ? "Saving…" : "Save", () => void save(false), { kind: "primary", disabled: state.notifyBusy }),
+            button("Save and send a test", () => void save(true), { disabled: state.notifyBusy })));
+}
 function settingsPage(d) {
     const stale = d.version && d.version !== VERSION;
-    return [title("Settings", "Cockpit web access and version information."), warnings(d), webAccessPanel(),
-        panel("Updates: web interface and helper",
+    return [title("Settings", "Notifications, Cockpit web access, and where Updates keeps things."), warnings(d), notifyPanel(), webAccessPanel(),
+        panel("About",
             h("p", {}, `Interface version: ${VERSION_LABEL} · Helper version: ${d.version || "unknown"}`),
             stale ? banner("warn", "The interface and helper versions differ. Update it in Plugins to bring them back in step.") : null,
             h("p", { class: "help" }, "Updates is installed, updated and removed in ",
@@ -854,7 +899,8 @@ function render() {
     if (!root) return;
     let body;
     if (state.page === "plugins") body = pluginsPage();
-    else if (state.admin !== true) body = [title("Updates", "Administrative access is required."), banner("warn", "Turn on administrative access in Cockpit's top bar to manage updates.")];
+    else if (state.admin === false) body = Kit.lockScreen("Updates", "installs packages and changes system settings");
+    else if (state.admin !== true) body = h("p", {}, "Loading…");
     else if (!state.data) body = [title("Updates", "Loading system information."), state.error ? banner("bad", state.error) : h("p", {}, "Loading…")];
     else body = [state.error ? banner("bad", state.error) : null, (pages[state.page] || overview)(state.data)];
     root.replaceChildren(
@@ -890,6 +936,7 @@ function watchSuperuser() {
             const before = state.admin;
             state.admin = proxy.Current === "init" ? null : proxy.Current !== "none";
             if (before !== state.admin) {
+                if (state.admin !== true) Object.assign(state, { data: null, feed: null, tasks: null, notify: null, cockpitPages: null });
                 refresh();
                 if (state.page === "plugins") state.admin === true ? void loadCockpitPages() : (state.cockpitPages = null);
                 if (state.page === "overview") state.admin === true ? void loadTasks() : (state.tasks = null);

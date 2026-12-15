@@ -173,7 +173,18 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
         const query = btoa(String.fromCharCode(...new TextEncoder().encode(options)));
         return `${new URL(cockpit.transport.uri(`channel/${cockpit.transport.csrf_token}`)).pathname}?${query}`;
     }
-    return { status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
+    /* Notifications for every plugin, sent by cockpit-notify (installed with Updates). */
+    const NOTIFY = "/usr/local/sbin/cockpit-notify";
+    const notifyStatus = async () => JSON.parse(await run([NOTIFY, "status"]));
+    const notifyTest = async () => JSON.parse(await run([NOTIFY, "test"]));
+    function notifySave(request) {
+        return new Promise((resolve, reject) => {
+            const p = cockpit.spawn([NOTIFY, "save"], { superuser: "require", err: "message", environ: [`COCKPIT_NOTIFY_USER=${request.user || ""}`] });
+            p.input(JSON.stringify(request.settings));
+            p.then(out => resolve(JSON.parse(out)), e => reject(new Error((e && e.message) || String(e))));
+        });
+    }
+    return { notifyStatus, notifySave, notifyTest, status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
         listExtracts, downloadUrl, schedule, start, webRedirect, scheduledTasks, logsFeed };
 })();

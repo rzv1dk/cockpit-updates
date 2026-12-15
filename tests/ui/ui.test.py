@@ -94,6 +94,9 @@ const FEED = {timezone: "Etc/UTC", hours: 24, level: "warning", truncated: false
         {at: NOW - 3600, source: "packages", level: "info", title: "apt-get install -y sl", message: "Installed 3: libgpm2, sl, libncurses6"}]};
 const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
+const NOTIFY = {enabled: false, url: "", hasToken: false, version: "1.0.0", lastSent: null, lastError: null,
+    events: {tasks: true, webhooks: true, backups: true, media: true, updates: true, storage: true, firewall: true},
+    labels: {tasks: "Scheduled Tasks", webhooks: "Webhooks", backups: "Cloud Sync", media: "Media Manager", updates: "Updates", storage: "Storage Console", firewall: "Network"}};
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
     if (argv[0] === "/usr/local/sbin/cockpit-scheduled-tasks-runner" && argv[1] === "tasks") return JSON.stringify(TASKS);
@@ -131,6 +134,11 @@ window.stubSpawn = (argv, input) => {
         if (command === "task-save") { window.savedTask = JSON.parse(input || "{}"); return JSON.stringify({saved: "nightly-report"}); }
         if (command && command.startsWith("task-")) return JSON.stringify({ok: true});
         return "{}";
+    }
+    if (argv[0] === "/usr/local/sbin/cockpit-notify") {
+        if (argv[1] === "save") { window.savedNotify = JSON.parse(input || "{}"); return JSON.stringify({...NOTIFY, ...window.savedNotify, hasToken: true}); }
+        if (argv[1] === "test") { window.notifyTested = true; return JSON.stringify({sent: true}); }
+        return JSON.stringify(NOTIFY);
     }
     if (argv[0] === "python3") return JSON.stringify(PLUGINS);
     if (argv[0] === "curl") {
@@ -187,7 +195,7 @@ with tempfile.TemporaryDirectory() as folder:
     base = f"http://127.0.0.1:{server.server_port}/cockpit-settings/index.html"
     errors = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        browser = (p.webkit.launch() if os.environ.get("UI_BROWSER") == "webkit" else p.chromium.launch(channel="chrome", args=["--no-sandbox"]))
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
@@ -232,6 +240,19 @@ with tempfile.TemporaryDirectory() as folder:
         page.click("button:text-is('Open Network')")
         assert page.evaluate("window.jumped") == "/cockpit-network/firewall"
         page.goto(f"{base}?n=71#/settings")
+        # Notifications: one address for every plugin, the token never shown, and a test message.
+        page.wait_for_selector(".panel:has-text('Notifications') input[aria-label='Send to']", timeout=10000)
+        assert page.locator(".notify-event").count() == 7
+        page.check(".panel:has-text('Notifications') label.check:has-text('Send notifications') input")
+        page.fill("input[aria-label='Send to']", "https://ntfy.example/alerts")
+        page.fill("input[aria-label='Access token']", "tk_test")
+        page.uncheck(".notify-event:has-text('Media Manager') input")
+        page.click("button:text-is('Save and send a test')")
+        page.wait_for_function("window.notifyTested", timeout=10000)
+        saved = page.evaluate("window.savedNotify")
+        assert saved["enabled"] and saved["url"] == "https://ntfy.example/alerts" and saved["token"] == "tk_test", saved
+        assert saved["events"]["media"] is False and saved["events"]["backups"] is True, saved
+        assert page.locator(".panel-title:text-is('About')").count() == 1
         page.click("button:text-is('Open Port forwarding')")
         assert page.evaluate("window.jumped") == "/cockpit-network/forwarding"
         # Logs: one timeline from every source, with filters and details.
@@ -257,6 +278,15 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.feedArgs && window.feedArgs[0] === '168'", timeout=10000)
         page.click(".feed-row:has-text('Allow-EmbyServer-8096')")
         page.wait_for_selector(".feed-detail button:text-is('View the full log')", timeout=10000)
+        # Limited access: a lock screen, except for Plugins (which only reads GitHub).
+        locked = browser.new_page(viewport={"width": 1280, "height": 900})
+        locked.add_init_script("window.limitedAccess = true;")
+        locked.add_init_script(SERVER)
+        locked.goto(f"{base}?n=95#/overview")
+        locked.wait_for_selector("h1:text-is('Administrative access needed')", timeout=10000)
+        locked.goto(f"{base}?n=96#/plugins")
+        locked.wait_for_selector("h1:text-is('Plugins')", timeout=10000)
+        locked.close()
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)

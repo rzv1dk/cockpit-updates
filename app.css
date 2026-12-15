@@ -151,7 +151,7 @@ table.grid .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, m
 .iconbtn:hover { background: var(--panel-2); border-color: var(--line); }
 .iconbtn.danger:hover { color: var(--bad); }
 
-input[type=text], input[type=password], input[type=search], select, textarea {
+input[type=text], input[type=password], input[type=search], input[type=url], input[type=number], select, textarea {
     height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); min-width: 0;
 }
 textarea { height: auto; padding: 6px 8px; }
@@ -462,3 +462,10 @@ h3.minor { font-size: 13px; margin: 4px 0 8px; }
 .feed-row:hover td, .feed-row.open td { background: var(--accent-soft); }
 .feed-detail td { white-space: normal; background: var(--panel-2); }
 .feed-detail pre { white-space: pre-wrap; word-break: break-word; max-height: 320px; margin: 0 0 8px; }
+.notify-events { display: flex; flex-direction: column; gap: 6px; }
+.notify-event .sub { color: var(--muted); }
+.form .frow { display: contents; }
+.form .frow[hidden] { display: none; }
+.form .frow > label.lbl { color: var(--muted); text-align: right; }
+.form .ctl input[type=url], .form .ctl input.wide { width: 100%; max-width: 460px; }
+.form .frow:has(.notify-events) > .lbl { align-self: start; padding-top: 2px; }
