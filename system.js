@@ -122,9 +122,10 @@ out = subprocess.run(["cockpit-bridge", "--packages"], capture_output=True, text
                      env={**os.environ, "LC_ALL": "C"}, timeout=20).stdout
 found = {}
 for line in out.splitlines():
-    parts = re.split(r"\\s{2,}", line.strip())
-    if len(parts) >= 2 and parts[-1].startswith("/"):
-        found[parts[0]] = parts[-1]
+    # "name  labels  path": cockpit-bridge pads the name to 20 characters, so a longer name has only one space after it.
+    name, path = line.split()[:1], re.search(r"\\s(/\\S+)\\s*$", line)
+    if name and path:
+        found[name[0]] = path[1]
 VERSION = re.compile(r"\\d+\\.\\d+\\.\\d+(?:-local)?")
 def text(path):
     try:
