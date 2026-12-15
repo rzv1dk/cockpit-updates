@@ -410,3 +410,12 @@ table.grid td.act .row { flex-wrap: nowrap; justify-content: flex-end; }
 ul.failed-tasks { margin: 0 0 8px; padding-left: 18px; }
 .task-toolbar { flex-wrap: wrap; }
 .task-toolbar .seg { flex: 1 0 100%; }
+.hook-table col.c-url { width: 15rem; }
+.hook-url { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.hook-url .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; font-size: 12px; }
+.hook-links { display: flex; flex-direction: column; gap: 6px; }
+.bind-list { display: flex; flex-direction: column; gap: 6px; padding: 6px 0 2px 22px; }
+.bind-list[hidden] { display: none; }
+.bind-addr { padding-left: 22px; }
+h3.minor { font-size: 13px; margin: 4px 0 8px; }
+.help.bad { color: var(--bad); }

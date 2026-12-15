@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.2.13";
+const VERSION = "0.3.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -25,6 +25,7 @@ const ICONS = {
     release: '<path d="M12 20V8M6 14l6-6 6 6M5 4h14"/>',
     schedule: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
     tasks: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M8 14l2 2 4-4"/>',
+    webhooks: '<path d="M9 7a3 3 0 1 1 4.5 2.6L16 14"/><path d="M6.5 11.5A3 3 0 1 0 9 16h6"/><path d="M16 14a3 3 0 1 1-1 4"/>',
     logs: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h6"/>',
     plugins: '<path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9 7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
@@ -60,6 +61,7 @@ const state = {
     otherRepos: null, otherLatest: {}, otherDraft: "", otherStatus: "",
     extractBusy: false, extractDownloading: false, extractResult: null, extractError: "",
     webRedirect: null, webRedirectError: "", webRedirectBusy: false,
+    hooks: null, hooksError: "", hooksBusy: false, hookOutput: null, hookWorking: "",
     tasks: null, tasksError: "", tasksBusy: false, taskFilter: "all", taskSearch: "", taskOutput: null, taskWorking: "",
 };
 function formatBytes(n) {
@@ -460,7 +462,7 @@ async function loadTasks() {
 }
 /* Times are shown in the server's time zone, the one its schedules use. */
 function serverZone() {
-    const zone = state.tasks?.timezone;
+    const zone = state.tasks?.timezone || state.hooks?.timezone;
     try { if (zone) { new Intl.DateTimeFormat([], { timeZone: zone }); return zone } } catch (_) { /* unknown to this browser */ }
     return undefined;
 }
@@ -532,7 +534,7 @@ function taskRow(t) {
             running && t.can.stop ? act("stop", "Stop", { kind: "danger" }) : t.can.run ? act("run", "Run now", { disabled: busy || running }) : slot("Run now"),
             t.can.pause ? act(t.enabled ? "pause" : "resume", t.enabled ? "Disable" : "Enable") : slot("Disable"),
             t.can.output ? act("output", "History") : slot("History"),
-            t.can.edit ? button("Edit", () => taskEditor(t), { disabled: busy }) : slot("Edit"),
+            t.can.edit ? button(t.scheduleOnly ? "Schedule" : "Edit", () => taskEditor(t), { disabled: busy, title: t.scheduleOnly ? "Change when this package's timer runs" : "" }) : slot("Schedule"),
             t.can.delete ? act("delete", "Delete", { kind: "danger" }) : slot("Delete"))));
 }
 function tasksPage() {
@@ -628,8 +630,101 @@ const TASK_TEMPLATES = {
         command: "systemctl restart SERVICE-NAME", schedule: { kind: "daily", time: "05:00" }, timeLimit: 15 },
 };
 
+/* A package timer: only its schedule changes, through a systemd override that package upgrades keep. */
+function scheduleEditor(t) {
+    const picker = schedulePicker(t.schedule);
+    const randomDelay = h("select", { "aria-label": "Random delay" }, [[0, "None"], [1, "Up to 1 minute"], [5, "Up to 5 minutes"], [15, "Up to 15 minutes"], [30, "Up to 30 minutes"], [60, "Up to 1 hour"]]
+        .map(([v, l]) => h("option", { value: v, selected: v === (t.randomDelay || 0) }, l)));
+    const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
+    const form = h("div", { class: "form" },
+        row("Task", h("span", {}, t.name), h("span", { class: "help mono" }, t.unit)),
+        row("Now", h("span", {}, t.when), t.customized ? h("span", { class: "help" }, "Changed here; the package's own schedule is kept underneath.") : null),
+        row("How often", picker.kind), ...picker.rows, row("", picker.preview),
+        row("Random delay", randomDelay),
+        t.customized ? row("", h("div", { class: "toolbar" }, button("Restore the package's schedule", async () => {
+            try { await SYS.taskAction("restore", t.id); toast(`Restored the package's schedule of ${t.name}.`); document.querySelector(".overlay")?.remove(); await loadTasks() }
+            catch (e) { toast(e.message, true) }
+        }))) : null,
+        h("p", { class: "full help" }, "The new schedule is saved as a systemd override (", h("span", { class: "mono" }, `/etc/systemd/system/${t.unit}.d/`), "), so package upgrades keep it."));
+    picker.show();
+    modal(`Change the schedule of ${t.name}`, form, "Save", async () => {
+        await SYS.taskSave({ id: t.id, schedule: picker.schedule(), randomDelay: Number(randomDelay.value) });
+        toast(`Changed the schedule of ${t.name}.`);
+        await loadTasks();
+    });
+}
+
+/* The schedule part of the task dialogs: how often, with the rows that go with it and a live preview. */
+function schedulePicker(current) {
+    const kind = h("select", { "aria-label": "How often" },
+        [["minutes", "Every few minutes"], ["hours", "Every few hours"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["custom", "Custom (systemd calendar)"]]
+            .map(([v, l]) => h("option", { value: v }, l)));
+    const every = h("select", { "aria-label": "Every" });
+    const minute = h("input", { type: "number", class: "short", min: 0, max: 59, value: 0, "aria-label": "At minute" });
+    const at = h("input", { type: "time", class: "short", value: "02:30", "aria-label": "At" });
+    const day = h("input", { type: "number", class: "short", min: 1, max: 28, value: 1, "aria-label": "Day of the month" });
+    const days = h("div", { class: "days" }, WEEKDAYS.map(d => h("label", { class: "check" }, h("input", { type: "checkbox", value: d, checked: d === "Mon" }), d)));
+    const custom = h("input", { type: "text", placeholder: "Mon..Fri 08:00", "aria-label": "Calendar expression" });
+    const preview = h("div", { class: "help task-preview", role: "status" });
+    const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
+    const rows = { every: row("Every", every), minute: row("At minute", minute), at: row("At", at), days: row("On", days),
+        day: row("Day of the month", day, h("span", { class: "help" }, "1 to 28, so it runs every month.")),
+        custom: row("Calendar", custom, h("span", { class: "help" }, "A systemd OnCalendar expression, such as Mon..Fri 08:00 or *-*-* 04:00.")) };
+    function schedule() {
+        const k = kind.value;
+        if (k === "minutes") return { kind: k, every: Number(every.value) };
+        if (k === "hours") return { kind: k, every: Number(every.value), minute: Number(minute.value) };
+        if (k === "daily") return { kind: k, time: at.value };
+        if (k === "weekly") return { kind: k, time: at.value, days: [...days.querySelectorAll("input:checked")].map(i => i.value) };
+        if (k === "monthly") return { kind: k, time: at.value, day: Number(day.value) };
+        return { kind: k, calendar: custom.value };
+    }
+    let timer = null;
+    function refresh() {
+        clearTimeout(timer);
+        timer = setTimeout(async () => {
+            try {
+                const p = await SYS.taskPreview({ schedule: schedule() });
+                preview.classList.remove("bad");
+                preview.replaceChildren(h("strong", {}, p.when), h("br"), `Next: ${p.next.join(", ") || "never"}`);
+            } catch (e) { preview.classList.add("bad"); preview.textContent = e.message }
+        }, 300);
+    }
+    function show() {
+        const k = kind.value;
+        const options = k === "minutes" ? [5, 10, 15, 20, 30] : [1, 2, 3, 4, 6, 8, 12];
+        if (k === "minutes" || k === "hours") {
+            const keep = every.value;
+            every.replaceChildren(...options.map(n => h("option", { value: n }, k === "minutes" ? `${n} minutes` : n === 1 ? "hour" : `${n} hours`)));
+            if (options.map(String).includes(keep)) every.value = keep;
+        }
+        rows.every.hidden = !["minutes", "hours"].includes(k);
+        rows.minute.hidden = k !== "hours";
+        rows.at.hidden = !["daily", "weekly", "monthly"].includes(k);
+        rows.days.hidden = k !== "weekly";
+        rows.day.hidden = k !== "monthly";
+        rows.custom.hidden = k !== "custom";
+        refresh();
+    }
+    const c = current || "";
+    let m;
+    if ((m = c.match(/^\*-\*-\* \*:00\/(\d+):00$/))) { kind.value = "minutes"; show(); every.value = String(Number(m[1])) }
+    else if ((m = c.match(/^\*-\*-\* 00\/(\d+):(\d\d):00$/))) { kind.value = "hours"; show(); every.value = String(Number(m[1])); minute.value = Number(m[2]) }
+    else if ((m = c.match(/^\*-\*-\* (\d\d:\d\d):00$/))) { kind.value = "daily"; at.value = m[1] }
+    else if ((m = c.match(/^([A-Z][a-z]{2}(?:,[A-Z][a-z]{2})*) \*-\*-\* (\d\d:\d\d):00$/))) {
+        kind.value = "weekly"; at.value = m[2]; days.querySelectorAll("input").forEach(i => { i.checked = m[1].split(",").includes(i.value) }) }
+    else if ((m = c.match(/^\*-\*-(\d\d) (\d\d:\d\d):00$/))) { kind.value = "monthly"; day.value = Number(m[1]); at.value = m[2] }
+    else if (c && !/[=;]/.test(c)) { kind.value = "custom"; custom.value = c }
+    else kind.value = "daily";
+    for (const control of [every, minute, at, day, custom]) control.addEventListener("input", refresh);
+    kind.addEventListener("change", show);
+    days.addEventListener("change", refresh);
+    return { kind, rows: Object.values(rows), preview, schedule, show };
+}
+
 /* The New task / Edit dialog. */
 function taskEditor(t) {
+    if (t?.scheduleOnly) return scheduleEditor(t);
     const cron = t?.kind === "cron";
     const accounts = state.tasks?.accounts || ["root"];
     const input = (attrs) => h("input", { type: "text", ...attrs });
@@ -759,6 +854,178 @@ function taskEditor(t) {
         const saved = await SYS.taskSave(request);
         toast(t ? `Saved ${t.name}.` : `Created ${saved.saved}.`);
         await loadTasks();
+    });
+}
+
+/* ---------- Webhooks: a secret link that starts a command or a scheduled task ---------- */
+async function loadHooks() {
+    if (state.hooksBusy) return;
+    state.hooksBusy = true; render();
+    try { state.hooks = await SYS.hooks(); state.hooksError = "" }
+    catch (e) { state.hooksError = e.message }
+    finally { state.hooksBusy = false; render() }
+}
+async function hookDo(x, action, run = null) {
+    if (action === "delete" && !window.confirm(`Delete the webhook "${x.name}"? Its link stops working.`)) return;
+    if (action === "stop" && !window.confirm(`Stop "${x.name}" now?`)) return;
+    state.hookWorking = `${x.id}:${action}`; render();
+    try {
+        const result = await SYS.hookAction(action, x.id, run);
+        if (action === "output") {
+            state.hookOutput = { hook: x, ...result };
+            requestAnimationFrame(() => document.querySelector(".task-history")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+            return;
+        }
+        toast({ run: `Started ${x.name}. See History for its output.`, stop: `Stopped ${x.name}.`, delete: `Deleted ${x.name}.`,
+                enable: `Enabled ${x.name}.`, disable: `Disabled ${x.name}. Calls to it are refused.` }[action]);
+        await loadHooks();
+    } catch (e) { toast(e.message, true) }
+    finally { state.hookWorking = ""; render() }
+}
+async function copyText(text, what) {
+    try { await navigator.clipboard.writeText(text); toast(`Copied ${what}.`) }
+    catch (_) { window.prompt(`Copy ${what}:`, text) }
+}
+const CALL_CODES = { 202: "Started", 409: "Already running", 429: "Too soon", 403: "Refused: disabled", 405: "Refused: GET", 500: "Couldn't start" };
+function hookRow(x) {
+    const busy = Boolean(state.hookWorking);
+    const working = action => state.hookWorking === `${x.id}:${action}`;
+    const act = (action, label, opts = {}) => button(working(action) ? "Working…" : label, () => void hookDo(x, action), { disabled: busy, ...opts });
+    const running = x.result === "running";
+    const url = x.urls[0] || "";
+    return h("tr", { class: x.enabled ? "" : "paused" },
+        h("td", {}, h("div", { class: "name" }, x.name),
+            h("div", { class: "sub mono", title: x.command || x.taskName }, x.kind === "task" ? `Starts the task: ${x.taskName}` : (x.command || "").split("\n")[0].slice(0, 120)),
+            h("div", { class: "sub" }, x.kind === "task" ? "as the task's own account" : `as ${x.user}`, x.allowGet ? " · POST or GET" : " · POST")),
+        h("td", {}, h("div", { class: "hook-url" }, h("span", { class: "mono", title: url.replace(/\/hook\/.*/, "/hook/•••") }, url.replace(/^\w+:\/\/|\/hook\/.*/g, "")),
+            button("Copy link", () => void copyText(url, "the webhook link"), { title: "Copies the full link with its secret" })),
+            x.urls.length > 1 ? h("div", { class: "sub" }, `or ${x.urls.length - 1} other address${x.urls.length > 2 ? "es" : ""} (in Edit)`) : null),
+        h("td", {}, h("div", {}, h("span", { class: "sub" }, "Called "), x.lastCall ? whenText(x.lastCall.at) : "—"),
+            h("div", {}, h("span", { class: "sub" }, "From "), x.lastCall ? h("span", { class: "mono" }, x.lastCall.from) : "—")),
+        h("td", {}, x.enabled ? resultBadge(x.result) || h("span", { class: "sub" }, "—") : badge("Disabled")),
+        h("td", { class: "act" }, h("div", { class: "row-actions task-actions" },
+            running ? act("stop", "Stop", { kind: "danger" }) : act("run", "Run now"),
+            act(x.enabled ? "disable" : "enable", x.enabled ? "Disable" : "Enable"),
+            act("output", "History"),
+            button("Edit", () => hookEditor(x), { disabled: busy }),
+            act("delete", "Delete", { kind: "danger" }))));
+}
+function hookHistory(out) {
+    const x = out.hook;
+    return h("div", { class: "task-history" }, panel(`History: ${x.name}`,
+        out.calls?.length ? [h("h3", { class: "minor" }, "Recent calls"),
+            h("table", { class: "grid run-table" }, h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "From"), h("th", {}, "Answer"))),
+                h("tbody", {}, out.calls.map(c => h("tr", {}, h("td", {}, whenText(c.at)), h("td", { class: "mono" }, c.from),
+                    h("td", {}, `${c.code} ${CALL_CODES[c.code] || ""}`)))))] : h("p", { class: "help" }, "No calls yet."),
+        out.runs?.length ? [h("h3", { class: "minor" }, "Runs"), h("table", { class: "grid run-table" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Took"), h("th", {}, "Result"), h("th", {}, "Exit code"), h("th", {}, ""))),
+            h("tbody", {}, out.runs.map(r => h("tr", { class: r.id === out.run ? "chosen" : "" },
+                h("td", {}, whenText(r.start)), h("td", {}, r.result === "running" ? "—" : duration(r.end - r.start)),
+                h("td", {}, resultBadge(r.result)), h("td", { class: "mono" }, r.exit ?? "—"),
+                h("td", { class: "act" }, r.id === out.run ? h("span", { class: "sub" }, "Shown below") : button("Show output", () => void hookDo(x, "output", r.id)))))))] : null,
+        h("pre", { class: "install-log task-output" }, out.text),
+        h("div", { class: "toolbar" }, button("Refresh", () => void hookDo(x, "output")), button("Close", () => { state.hookOutput = null; render() }))));
+}
+function listenerPanel(l) {
+    const enabled = h("input", { type: "checkbox", checked: l.enabled });
+    const port = h("input", { type: "number", class: "short", min: 1024, max: 65535, value: l.port, "aria-label": "Port" });
+    const tls = h("select", { "aria-label": "Protocol" }, [["https", "HTTPS, with Cockpit's certificate"], ["http", "HTTP (only on a private network such as Tailscale, or behind a proxy)"]]
+        .map(([v, t]) => h("option", { value: v, selected: (v === "https") === l.tls }, t)));
+    const all = l.binds.includes("all");
+    const allBox = h("input", { type: "radio", name: "bindmode", value: "all", checked: all });
+    const someBox = h("input", { type: "radio", name: "bindmode", value: "some", checked: !all });
+    const picks = h("div", { class: "bind-list", hidden: all }, l.interfaces.map(i => h("div", { class: "bind-if" },
+        h("label", { class: "check" }, h("input", { type: "checkbox", value: `iface:${i.interface}`, checked: l.binds.includes(`iface:${i.interface}`) }),
+            h("strong", {}, i.interface), h("span", { class: "sub" }, i.up ? "" : " (down)"), h("span", { class: "sub" }, " · the whole interface")),
+        i.addresses.map(a => h("label", { class: "check bind-addr" }, h("input", { type: "checkbox", value: `addr:${a}`, checked: l.binds.includes(`addr:${a}`) }),
+            h("span", { class: "mono" }, a))))));
+    const toggle = () => { picks.hidden = allBox.checked };
+    allBox.addEventListener("change", toggle); someBox.addEventListener("change", toggle);
+    const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
+    const save = async () => {
+        const binds = allBox.checked ? ["all"] : [...picks.querySelectorAll("input:checked")].map(i => i.value);
+        state.hooksBusy = true; render();
+        try {
+            await SYS.listenerSave({ enabled: enabled.checked, port: Number(port.value), tls: tls.value === "https", binds });
+            toast(enabled.checked ? "The webhook listener is on." : "The webhook listener is off.");
+            state.hooksBusy = false; await loadHooks();
+        } catch (e) { toast(e.message, true) }
+        finally { state.hooksBusy = false; render() }
+    };
+    const status = !l.enabled ? badge("Off") : l.active === "active" ? badge("Listening", "ok") : badge(l.active === "activating" ? "Starting" : "Not running", "bad");
+    return panel("Listener",
+        h("p", {}, status, l.enabled ? ` · ${l.tls ? "HTTPS" : "HTTP"} on port ${l.port} · ${all ? "all addresses" : l.binds.map(b => b.split(":")[1]).join(", ")}` : " · no calls are accepted"),
+        l.problem ? h("pre", { class: "install-log" }, l.problem) : null,
+        l.firewall ? banner("warn", l.firewall) : null,
+        h("div", { class: "form" },
+            row("", h("label", { class: "check" }, enabled, " Accept webhook calls")),
+            row("Port", port, h("span", { class: "help" }, "Cockpit uses 9090; 9091 is a good choice.")),
+            row("Protocol", tls, l.certificate ? null : h("span", { class: "help bad" }, "Cockpit's certificate wasn't found, so only HTTP is possible.")),
+            row("Listen on", h("label", { class: "check" }, allBox, " All addresses"), h("label", { class: "check" }, someBox, " Only these interfaces or addresses:"), picks,
+                h("span", { class: "help" }, "Choose an interface (such as tailscale0) to take calls on all its addresses, even if they change, or single addresses."))),
+        h("div", { class: "toolbar" }, button(state.hooksBusy ? "Saving…" : "Save", () => void save(), { kind: "primary", disabled: state.hooksBusy })));
+}
+function webhooksPage() {
+    const data = state.hooks;
+    const out = state.hookOutput;
+    return [
+        title("Webhooks", "A secret link that another system calls to run a command or start a scheduled task on this server."),
+        data?.timezone ? h("p", { class: "help zone-note" }, `Times are in the server's time zone, ${data.timezone}.`) : null,
+        state.hooksError ? banner("bad", state.hooksError) : null,
+        data && !data.systemd ? banner("warn", "Webhooks need systemd, which isn't running here.") : null,
+        data && !data.listener.enabled && data.hooks.length ? banner("warn", "The listener is off, so calls to these webhooks aren't accepted. Turn it on under Listener.") : null,
+        panel("Webhooks",
+            h("div", { class: "toolbar" }, h("span", { class: "spacer" }),
+                button(state.hooksBusy ? "Loading…" : "Refresh", () => void loadHooks(), { disabled: state.hooksBusy }),
+                button("New webhook", () => hookEditor(null), { kind: "primary", disabled: !data?.systemd })),
+            !data ? h("p", {}, state.hooksBusy ? "Loading webhooks…" : "")
+                : data.hooks.length ? h("table", { class: "grid task-table hook-table" },
+                    h("colgroup", {}, h("col"), h("col", { class: "c-url" }), h("col", { class: "c-runs" }), h("col", { class: "c-status" }), h("col", { class: "c-act" })),
+                    h("thead", {}, h("tr", {}, h("th", {}, "Webhook"), h("th", {}, "Link"), h("th", {}, "Last call"), h("th", {}, "Last status"), h("th", {}, ""))),
+                    h("tbody", {}, data.hooks.map(hookRow)))
+                : h("p", { class: "empty" }, "No webhooks yet. New webhook makes one.")),
+        out ? hookHistory(out) : null,
+        data ? listenerPanel(data.listener) : null,
+        h("p", { class: "help" }, "Call a webhook with POST (or GET, if allowed) to its link, for example: curl -X POST LINK. It answers at once with 202 and {\"status\": \"started\"}, or 409 if it is still running; its output is under History. Anyone with the link can start it, so keep it secret: Edit can make a new link, which stops the old one. The request body is ignored. Calls are refused while a webhook is disabled or the listener is off."),
+    ];
+}
+function hookEditor(x) {
+    const data = state.hooks;
+    const row = (label, ...control) => h("div", { class: "frow" }, h("label", { class: "lbl" }, label), h("div", { class: "ctl" }, ...control));
+    const name = h("input", { type: "text", value: x?.id || "", placeholder: "deploy-site", maxlength: 40, disabled: Boolean(x), "aria-label": "Name" });
+    const description = h("input", { type: "text", value: x?.description || "", maxlength: 200, placeholder: "What it does", "aria-label": "Description" });
+    const kind = h("select", { "aria-label": "What it does" }, [["command", "Run commands"], ["task", "Start a scheduled task"]]
+        .map(([v, l]) => h("option", { value: v, selected: (x?.kind || "command") === v }, l)));
+    const user = h("select", { "aria-label": "Run as" }, data.accounts.map(a => h("option", { value: a, selected: (x?.user || "root") === a }, a)));
+    const command = h("textarea", { rows: 6, class: "mono", placeholder: "#!/bin/sh lines, for example:\ncd /srv/site && git pull", "aria-label": "Command" }, x?.command || "");
+    const task = h("select", { "aria-label": "Task" }, data.tasks.map(t => h("option", { value: t.id, selected: x?.task === t.id }, t.name)));
+    const timeLimit = h("select", { "aria-label": "Stop after" }, [[0, "No limit"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [120, "2 hours"], [360, "6 hours"], [720, "12 hours"], [1440, "24 hours"]]
+        .map(([v, l]) => h("option", { value: v, selected: v === (x?.timeLimit || 0) }, l)));
+    const allowGet = h("input", { type: "checkbox", checked: Boolean(x?.allowGet) });
+    const enabled = h("input", { type: "checkbox", checked: x ? x.enabled : true });
+    const newSecret = h("input", { type: "checkbox" });
+    const commandRows = [row("Run as", user), row("Command", command, h("span", { class: "help" }, "Runs with /bin/sh in the account's home folder; several lines are fine."))];
+    const taskRows = [row("Task", task, h("span", { class: "help" }, "Starts the task's service now, as it would run on its schedule."))];
+    const show = () => { commandRows.forEach(r => { r.hidden = kind.value !== "command" }); taskRows.forEach(r => { r.hidden = kind.value !== "task" }) };
+    kind.addEventListener("change", show);
+    const form = h("div", { class: "form" },
+        row("Name", name, h("span", { class: "help" }, x ? "A webhook's name can't be changed." : "Lowercase letters, numbers and dashes.")),
+        row("Description", description),
+        row("What it does", kind), ...commandRows, ...taskRows,
+        row("Stop after", timeLimit),
+        row("", h("label", { class: "check" }, allowGet, " Also accept GET (for services that can't send POST)")),
+        row("", h("label", { class: "check" }, enabled, " Enabled")),
+        x ? row("Links", h("div", { class: "hook-links" }, x.urls.map(u => h("div", { class: "hook-url" }, h("span", { class: "mono" }, u.replace(/\/hook\/.*/, "/hook/•••")),
+            button("Copy", () => void copyText(u, "the webhook link"))))),
+            h("label", { class: "check" }, newSecret, " Make a new secret link (the old link stops working)")) : null);
+    show();
+    if (!data.tasks.length) kind.querySelector("option[value=task]").disabled = true;
+    modal(x ? `Edit ${x.name}` : "New webhook", form, x ? "Save" : "Create", async () => {
+        const saved = await SYS.hookSave({ id: x?.id, name: name.value.trim(), description: description.value.trim(), kind: kind.value,
+            user: user.value, command: command.value, task: task.value, timeLimit: Number(timeLimit.value),
+            allowGet: allowGet.checked, enabled: enabled.checked, newSecret: newSecret.checked });
+        toast(x ? `Saved ${x.name}.` : `Created ${saved.saved}. Copy its link from the list.`);
+        await loadHooks();
     });
 }
 
@@ -1075,10 +1342,10 @@ function pluginsPage() {
         state.admin !== true && canInstall ? banner("warn", "Turn on administrative access in Cockpit's top bar to install updates.") : null];
 }
 
-const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, tasks: tasksPage, plugins: pluginsPage, settings: settingsPage };
+const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, tasks: tasksPage, webhooks: webhooksPage, plugins: pluginsPage, settings: settingsPage };
 /* Overview stands alone at the top, as in Storage Console and Cloud Sync. */
-const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule", "logs"]], ["System", ["tasks", "plugins", "settings"]]];
-const labels = { overview: "Overview", updates: "Package Updates", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", tasks: "Scheduled tasks", plugins: "Plugins", settings: "Settings" };
+const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule", "logs"]], ["System", ["tasks", "webhooks", "plugins", "settings"]]];
+const labels = { overview: "Overview", updates: "Package Updates", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", tasks: "Scheduled tasks", webhooks: "Webhooks", plugins: "Plugins", settings: "Settings" };
 function render() {
     const root = document.getElementById("app");
     if (!root) return;
@@ -1112,6 +1379,7 @@ function route() {
     if (state.page === "plugins" && !state.pluginsBusy) void checkPluginReleases();
     if (state.page === "plugins" && state.admin === true) void loadCockpitPages();
     if ((state.page === "tasks" || state.page === "overview") && state.admin === true) void loadTasks();
+    if (state.page === "webhooks" && state.admin === true) void loadHooks();
 }
 function watchSuperuser() {
     try {
@@ -1123,6 +1391,7 @@ function watchSuperuser() {
                 refresh();
                 if (state.page === "plugins") state.admin === true ? void loadCockpitPages() : (state.cockpitPages = null);
                 if (state.page === "tasks" || state.page === "overview") state.admin === true ? void loadTasks() : (state.tasks = null);
+                if (state.page === "webhooks") state.admin === true ? void loadHooks() : (state.hooks = null);
             }
         };
         proxy.wait(update); proxy.addEventListener("changed", update);

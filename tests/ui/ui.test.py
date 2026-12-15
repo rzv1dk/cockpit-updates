@@ -53,7 +53,8 @@ const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone
      enabled: true, paused: false, owner: "Media Manager", link: "/disk-usage/youtube", source: "", createdHere: false, can: can(true, true, false, false, true)},
     {id: "timer:fstrim.timer", kind: "timer", name: "Discard unused blocks on filesystems from /etc/fstab", unit: "fstrim.timer", description: "",
      command: "/sbin/fstrim --listed-in /etc/fstab", user: "root", schedule: "weekly", when: "Weekly on Mon at 00:00", next: null, last: null,
-     result: null, enabled: false, paused: false, owner: null, link: null, source: "/usr/lib/systemd/system", createdHere: false, can: can(true, true, false, false, true)},
+     result: null, enabled: false, paused: false, owner: null, link: null, source: "/usr/lib/systemd/system", createdHere: false,
+     scheduleOnly: true, customized: true, randomDelay: 0, can: can(true, true, true, false, true)},
     {id: "cron:/etc/cron.d/cloud-sync:aaaaaaaaaaaa:1", kind: "cron", name: "Nightly photos", description: "Nightly photos", command: "/usr/local/bin/cloud-sync run photos",
      user: "root", schedule: "15 3 * * *", when: "Daily at 03:15", next: NOW + 7200, last: null, result: null, enabled: true, paused: false,
      owner: "Cloud Sync", link: "/cloud-sync", source: "/etc/cron.d/cloud-sync", createdHere: false, can: can(true, false, false, false, true)},
@@ -68,6 +69,17 @@ const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone
      command: "test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }", user: "root", schedule: "25 6 * * *",
      when: "Daily at 06:25", next: NOW + 20000, last: null, result: null, enabled: true, paused: false, owner: null, link: null,
      source: "/etc/crontab", createdHere: false, scripts: ["apt-compat", "dpkg", "logrotate"], anacron: false, can: can(true, false, false, false, true)}]};
+const HOOKS = {systemd: true, timezone: "Australia/Adelaide", accounts: ["root", "tester"],
+    tasks: [{id: "timer:cockpit-task-nightly-report.timer", name: "Write a nightly report"}],
+    listener: {enabled: true, port: 9091, tls: true, binds: ["iface:tailscale0"], active: "active", problem: "", certificate: true, firewall: "",
+        interfaces: [{interface: "lo", addresses: ["127.0.0.1"], up: true}, {interface: "eth0", addresses: ["192.0.2.10"], up: true},
+                     {interface: "tailscale0", addresses: ["100.64.0.5"], up: true}]},
+    hooks: [{id: "deploy-site", name: "Deploy the site", description: "Deploy the site", kind: "command", command: "cd /srv/site && git pull",
+             user: "tester", allowGet: false, enabled: true, timeLimit: 15, urls: ["https://100.64.0.5:9091/hook/" + "s".repeat(43)],
+             last: NOW - 600, result: "success", lastCall: {at: NOW - 600, from: "100.64.0.9", code: 202}},
+            {id: "report-now", name: "Report now", description: "Report now", kind: "task", task: "timer:cockpit-task-nightly-report.timer",
+             taskName: "Write a nightly report", user: "root", allowGet: true, enabled: false, timeLimit: 0,
+             urls: ["https://100.64.0.5:9091/hook/" + "t".repeat(43)], last: null, result: null, lastCall: null}]};
 const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 window.stubSpawn = (argv, input) => {
@@ -93,6 +105,13 @@ window.stubSpawn = (argv, input) => {
             return JSON.stringify({unit: "cockpit-task-nightly-report.service", runs: RUNS, run: chosen,
                 text: chosen === RUNS[0].id ? "2026-12-15 02:30:00  report done\n" : "2026-12-13 02:30:00  slow run\n2026-12-13 03:30:00  timed out\n"});
         }
+        if (command === "hooks") return JSON.stringify(HOOKS);
+        if (command === "hook-save") { window.savedHook = JSON.parse(input || "{}"); return JSON.stringify({saved: window.savedHook.name || "deploy-site"}); }
+        if (command === "listener-save") { window.savedListener = JSON.parse(input || "{}"); return JSON.stringify(HOOKS.listener); }
+        if (command === "hook-output") return JSON.stringify({unit: "cockpit-hook-deploy-site.service", runs: RUNS.slice(0, 1), run: RUNS[0].id,
+            text: "2026-12-15 10:00:00  Already up to date.\n", calls: [{at: NOW - 600, from: "100.64.0.9", code: 202}, {at: NOW - 700, from: "100.64.0.9", code: 409}]});
+        if (command && command.startsWith("hook-")) return JSON.stringify({ok: true});
+        if (command === "task-save") { window.savedTask = JSON.parse(input || "{}"); return JSON.stringify({saved: "nightly-report"}); }
         if (command === "task-alerts-save") { window.savedAlerts = JSON.parse(input || "{}"); return JSON.stringify({enabled: true, url: window.savedAlerts.url, hasToken: false}); }
         if (command === "task-alerts-test") { window.alertTested = true; return JSON.stringify({sent: true}); }
         if (command === "task-save") { window.savedTask = JSON.parse(input || "{}"); return JSON.stringify({saved: "nightly-report"}); }
@@ -113,7 +132,7 @@ window.stubSpawn = (argv, input) => {
 };
 """ % (VERSION, VERSION, VERSION)
 PAGE_TITLES = {"overview": "Overview", "updates": "Package Updates", "release": "Release Upgrade",
-               "schedule": "Automatic Updates", "logs": "Logs", "tasks": "Scheduled tasks", "plugins": "Plugins", "settings": "Settings"}
+               "schedule": "Automatic Updates", "logs": "Logs", "tasks": "Scheduled tasks", "webhooks": "Webhooks", "plugins": "Plugins", "settings": "Settings"}
 
 
 def shots(page, name, ready="h1", reload=True):
@@ -243,6 +262,46 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_selector("input[aria-label='Cron schedule']", timeout=10000)
         assert page.input_value("input[aria-label='Cron schedule']") == "*/5 * * * *"
         shots(page, "tasks-edit-cron", ready="input[aria-label='Cron schedule']", reload=False)
+        # A package timer's schedule can be changed, and restored.
+        page.goto(f"{base}?n=50#/tasks")
+        page.click(".task-table tr:has-text('Discard unused') button:text-is('Schedule')")
+        page.wait_for_selector(".modal >> text=Restore the package's schedule", timeout=10000)
+        page.select_option(".modal select[aria-label='How often']", "daily")
+        page.fill(".modal input[aria-label='At']", "04:45")
+        shots(page, "tasks-schedule", ready=".modal .task-preview", reload=False)
+        page.locator(".modal button:text-is('Save')").click()
+        page.wait_for_function("window.savedTask && window.savedTask.id === 'timer:fstrim.timer'", timeout=10000)
+        assert page.evaluate("window.savedTask") == {"id": "timer:fstrim.timer", "schedule": {"kind": "daily", "time": "04:45"}, "randomDelay": 0}
+        # Webhooks: the list, history with calls, a new webhook that starts a task, and the listener's addresses.
+        page.goto(f"{base}?n=60#/webhooks")
+        page.wait_for_selector(".hook-table tr:has-text('Deploy the site') >> text=100.64.0.9", timeout=10000)
+        assert page.locator(".hook-table tr:has-text('Report now') >> text=Disabled").count() == 1
+        assert page.locator(".hook-table tr:has-text('Report now') button:text-is('Enable')").count() == 1
+        assert page.locator(".hook-table .hook-url .mono:text-is('100.64.0.5:9091')").count() == 2, "the list shows where, not the secret"
+        assert "s" * 43 not in page.locator(".hook-table").inner_html(), "secrets aren't in the list"
+        for column in range(1, 6):
+            rights = page.locator(f".hook-table tbody tr .task-actions > :nth-child({column})").evaluate_all(
+                "els => els.map(e => Math.round(e.getBoundingClientRect().right))")
+            assert len(rights) == 2 and len(set(rights)) == 1, f"webhook action column {column} ends at {rights}"
+        page.click(".hook-table tr:has-text('Deploy the site') button:text-is('History')")
+        page.wait_for_selector(".task-history >> text=409 Already running", timeout=10000)
+        shots(page, "webhooks", ready=".task-history", reload=False)
+        page.click("button:text-is('New webhook')")
+        page.fill(".modal input[aria-label='Name']", "report-now-2")
+        page.select_option(".modal select[aria-label='What it does']", "task")
+        assert not page.locator(".modal textarea[aria-label='Command']").is_visible()
+        shots(page, "webhooks-new", ready=".modal", reload=False)
+        page.locator(".modal button:text-is('Create')").click()
+        page.wait_for_function("window.savedHook", timeout=10000)
+        hook = page.evaluate("window.savedHook")
+        assert hook["kind"] == "task" and hook["task"] == "timer:cockpit-task-nightly-report.timer" and hook["name"] == "report-now-2", hook
+        page.wait_for_selector(".overlay", state="detached", timeout=10000)
+        assert page.locator(".bind-list input[value='iface:tailscale0']").is_checked()
+        page.check(".bind-list input[value='addr:192.0.2.10']")
+        page.click(".panel:has-text('Listener') button:text-is('Save')")
+        page.wait_for_function("window.savedListener", timeout=10000)
+        listener = page.evaluate("window.savedListener")
+        assert sorted(listener.pop("binds")) == ["addr:192.0.2.10", "iface:tailscale0"] and listener == {"enabled": True, "port": 9091, "tls": True}, listener
         # Overview: a Scheduled tasks summary with the failed task.
         page.goto(f"{base}?n=40#/overview")
         page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)

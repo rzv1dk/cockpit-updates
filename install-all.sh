@@ -420,6 +420,13 @@ remove_plugin() { # plugin
                 if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
                 say "  turned off failure alerts for scheduled tasks"
             fi
+            # The webhook listener runs Settings' helper too. Webhooks' own services stay, but nothing calls them.
+            if [ -e "$ROOT/etc/systemd/system/cockpit-settings-webhooks.service" ]; then
+                if [ -z "$ROOT" ]; then systemctl disable --now cockpit-settings-webhooks.service >/dev/null 2>&1 || true; fi
+                rm -f -- "$ROOT/etc/systemd/system/cockpit-settings-webhooks.service"
+                if [ -z "$ROOT" ]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+                say "  turned off the webhook listener"
+            fi
             for path in "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/etc/cron.d/cockpit-settings" \
                 "$ROOT/usr/local/sbin/cockpit-system-runner" "$ROOT/etc/cron.d/cockpit-system"; do
                 if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi

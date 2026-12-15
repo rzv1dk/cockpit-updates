@@ -10,7 +10,9 @@ import os
 import pwd
 import re
 import shlex
+import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -29,7 +31,7 @@ RUN = Path("/run/cockpit-settings")
 CRON = Path("/etc/cron.d/cockpit-settings")
 OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-settings-runner"
-VERSION = "0.2.13"
+VERSION = "0.3.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -1567,6 +1569,56 @@ def task_options(name):
     return options
 
 
+OVERRIDE_NAME = "cockpit-settings-schedule.conf"
+
+
+def override_delay(path):
+    try:
+        m = re.search(r"^RandomizedDelaySec=(\d+)min$", path.read_text(), re.M)
+        return int(m[1]) if m else 0
+    except OSError:
+        return 0
+
+
+def schedule_override(task, request):
+    """A package timer's new schedule, as a drop-in that replaces its triggers. Package upgrades keep it."""
+    calendar = calendar_preview(calendar_for(request.get("schedule") or {}))["calendar"]
+    delay = request.get("randomDelay", 0)
+    if delay not in RANDOM_DELAYS:
+        raise RuntimeError("Choose a random delay from the list.")
+    folder = TASK_UNITS / f"{task['unit']}.d"
+    folder.mkdir(exist_ok=True, mode=0o755)
+    # Empty assignments clear the package's own triggers first.
+    (folder / OVERRIDE_NAME).write_text(
+        f"{TASK_MARK} Schedule changed from Scheduled tasks; remove this file to restore the package's schedule.\n"
+        "[Timer]\nOnCalendar=\nOnActiveSec=\nOnBootSec=\nOnStartupSec=\nOnUnitActiveSec=\nOnUnitInactiveSec=\n"
+        f"OnCalendar={calendar}\nRandomizedDelaySec={delay}min\n")
+    tool(["systemctl", "daemon-reload"])
+    if task["enabled"]:
+        tool(["systemctl", "restart", task["unit"]])
+    log_change(f"changed the schedule of {task['name']}",
+               f"{task['unit']}: {task['when']} -> {calendar_describe(calendar) or calendar}"
+               + (f", up to {delay} minutes' random delay" if delay else "") + f".\nOverride: {folder / OVERRIDE_NAME}")
+    return {"saved": task["name"]}
+
+
+def restore_schedule(identifier):
+    task = find_task(identifier)
+    path = TASK_UNITS / f"{task.get('unit', '')}.d" / OVERRIDE_NAME
+    if task["kind"] != "timer" or not path.exists():
+        raise RuntimeError("This task's schedule hasn't been changed here.")
+    path.unlink()
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+    tool(["systemctl", "daemon-reload"])
+    if task["enabled"]:
+        tool(["systemctl", "restart", task["unit"]])
+    log_change(f"restored the package's schedule of {task['name']}", f"Removed {path}.")
+    return {"restored": task["name"]}
+
+
 def timer_tasks():
     if not has_systemd():
         return []
@@ -1600,6 +1652,9 @@ def timer_tasks():
                 owner, link, title = plugin, route, label.format(match[1])
         if name == f"{WATCH_UNIT}.timer":
             owner, link, title = "Settings", "#/tasks", "Failure alerts check"
+        # Package timers: their schedule can be changed with a systemd override, which upgrades keep.
+        override = TASK_UNITS / f"{name}.d" / OVERRIDE_NAME
+        schedule_editable = not created and not owner
         state = timer.get("UnitFileState", "")
         enabled = timer.get("ActiveState") == "active" and name not in paused
         command = ""
@@ -1630,8 +1685,10 @@ def timer_tasks():
             "source": f"{TASK_UNITS}/{name}" if created else name, "createdHere": created,
             "persistent": timer.get("Persistent") == "yes",
             "options": task_options(name[len(TASK_PREFIX):-len(".timer")]) if created else None,
+            "scheduleOnly": schedule_editable, "customized": override.exists(),
+            "randomDelay": override_delay(override) if override.exists() else 0,
             "can": {"run": True, "pause": state in ("enabled", "disabled") or name in paused,
-                    "edit": created, "delete": created, "output": True, "stop": True},
+                    "edit": created or schedule_editable, "delete": created, "output": True, "stop": True},
         })
     return tasks
 
@@ -2088,6 +2145,11 @@ def task_preview(request):
 def task_save(request):
     """Create or change a task. New tasks are systemd timers; an account's cron job can be changed in place."""
     identifier = request.get("id")
+    if identifier and identifier.startswith("timer:") and not identifier.startswith(f"timer:{TASK_PREFIX}"):
+        task = find_task(identifier)
+        if not task.get("scheduleOnly"):
+            raise RuntimeError("This task is changed on its plugin's page.")
+        return schedule_override(task, request)
     command = request.get("command")
     if not isinstance(command, str) or not command.strip() or len(command) > 8000 or "\0" in command:
         raise RuntimeError("Enter the command to run (up to 8000 characters).")
@@ -2113,7 +2175,7 @@ def task_save(request):
     name = request.get("name")
     if identifier:
         task = find_task(identifier)
-        if not task["can"]["edit"]:
+        if not task["can"]["edit"] or not task.get("createdHere"):
             raise RuntimeError("Only tasks created here can be edited.")
         name = task["unit"][len(TASK_PREFIX):-len(".timer")]
     elif not isinstance(name, str) or not TASK_NAME_RE.fullmatch(name):
@@ -2293,6 +2355,503 @@ def task_watch():
     return {"sent": sent}
 
 
+# --- webhooks: an outside call that starts a command or a scheduled task ---
+
+HOOKS_FILE = Path("/etc/cockpit-settings/webhooks.json")
+HOOK_SCRIPTS = Path("/etc/cockpit-settings/webhooks")
+HOOK_PREFIX = "cockpit-hook-"
+LISTENER_UNIT = "cockpit-settings-webhooks"
+HOOK_CALLS = STATE / "webhook-calls.json"
+COCKPIT_CERTS = Path("/etc/cockpit/ws-certs.d")
+HOOK_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,64}")
+IFACE_RE = re.compile(r"[A-Za-z0-9_.:@-]{1,15}")
+LISTENER_SERVICE = f"""{TASK_MARK}
+[Unit]
+Description=Cockpit Settings: webhook listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart={RUNNER} webhook-serve
+Restart=on-failure
+RestartSec=5
+ProtectSystem=strict
+ReadWritePaths={STATE}
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def ipv6_available():
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_STREAM).close()
+        return True
+    except OSError:
+        return False
+
+
+def any_address():
+    """Every address: IPv6 and IPv4 together where IPv6 is on, else IPv4 only."""
+    return "::" if ipv6_available() else "0.0.0.0"
+
+
+def hooks_data():
+    try:
+        data = json.loads(HOOKS_FILE.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    listener = data.get("listener") if isinstance(data.get("listener"), dict) else {}
+    listener = {"enabled": listener.get("enabled") is True, "port": listener.get("port") or 9091,
+                "tls": listener.get("tls", True) is not False, "binds": listener.get("binds") or ["all"]}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    return {"listener": listener, "hooks": hooks}
+
+
+def save_hooks_data(data):
+    HOOKS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    temp = HOOKS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=1))
+    temp.chmod(0o600)
+    temp.replace(HOOKS_FILE)
+
+
+def network_choices():
+    """Network interfaces and their addresses, for choosing where the listener accepts calls."""
+    done = tool(["ip", "-j", "addr", "show"], timeout=10)
+    try:
+        links = json.loads(done.stdout or "[]")
+    except ValueError:
+        links = []
+    choices = []
+    for link in links:
+        name = link.get("ifname") or ""
+        if not IFACE_RE.fullmatch(name):
+            continue
+        addresses = [a["local"] for a in link.get("addr_info", []) if a.get("local") and a.get("scope") != "link"]
+        choices.append({"interface": name, "addresses": addresses, "up": "UP" in (link.get("flags") or [])})
+    return choices
+
+
+def valid_binds(binds):
+    if not isinstance(binds, list) or not binds or len(binds) > 20:
+        raise RuntimeError("Choose where to accept webhook calls: all addresses, or at least one interface or address.")
+    if "all" in binds:
+        return ["all"]
+    known = network_choices()
+    names = {c["interface"] for c in known}
+    addresses = {a for c in known for a in c["addresses"]}
+    clean = []
+    for bind in binds:
+        kind, _, value = str(bind).partition(":")
+        if kind == "iface" and value in names:
+            clean.append(f"iface:{value}")
+        elif kind == "addr" and value in addresses:
+            clean.append(f"addr:{value}")
+        else:
+            raise RuntimeError(f"{value or bind} isn't an interface or address on this server.")
+    return sorted(set(clean))
+
+
+def bind_addresses(binds):
+    """The addresses a set of choices stands for now (an interface's addresses can change)."""
+    if "all" in binds:
+        return None
+    known = {c["interface"]: c["addresses"] for c in network_choices()}
+    found = []
+    for bind in binds:
+        kind, _, value = bind.partition(":")
+        found += known.get(value, []) if kind == "iface" else [value]
+    return found
+
+
+def hook_calls():
+    try:
+        data = json.loads(HOOK_CALLS.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def hook_urls(listener, token):
+    scheme = "https" if listener["tls"] else "http"
+    addresses = bind_addresses(listener["binds"])
+    if addresses is None:
+        host = osinfo()["host"]
+        addresses = [host] + [a for c in network_choices() if c["interface"] != "lo" for a in c["addresses"]]
+    urls = []
+    for address in addresses:
+        shown = f"[{address}]" if ":" in address else address
+        urls.append(f"{scheme}://{shown}:{listener['port']}/hook/{token}")
+    return urls
+
+
+def listener_state():
+    data = hooks_data()["listener"]
+    active = systemctl("is-active", f"{LISTENER_UNIT}.service") if has_systemd() else "unknown"
+    problem = ""
+    if data["enabled"] and active != "active":
+        problem = tool(["journalctl", "-u", f"{LISTENER_UNIT}.service", "-n", "5", "--no-pager", "-o", "cat"], timeout=20).stdout.strip()
+    certificate = cockpit_certificate()
+    return {**data, "active": active, "problem": problem[-800:], "certificate": bool(certificate),
+            "interfaces": network_choices(), "firewall": firewall_note(data["port"])}
+
+
+def firewall_note(port):
+    if shutil.which("ufw"):
+        status = tool(["ufw", "status"], timeout=10).stdout
+        if status.startswith("Status: active") and not re.search(rf"^{port}(/tcp)?\s+ALLOW", status, re.M):
+            return f"The ufw firewall is on and doesn't allow port {port}. To accept calls: sudo ufw allow {port}/tcp"
+    return ""
+
+
+def cockpit_certificate():
+    """Cockpit's own certificate (the last one in ws-certs.d, as Cockpit picks), to serve HTTPS with."""
+    try:
+        certs = sorted(p for p in COCKPIT_CERTS.iterdir() if p.suffix in (".cert", ".crt") and p.is_file())
+    except OSError:
+        return None
+    if not certs:
+        return None
+    cert = certs[-1]
+    key = cert.with_suffix(".key")
+    return (str(cert), str(key) if key.exists() else None)
+
+
+def list_hooks():
+    data = hooks_data()
+    calls = hook_calls()
+    units = [f"{HOOK_PREFIX}{name}.service" for name in data["hooks"]]
+    props = unit_properties(units, ["Id", "Result", "ActiveState", "ExecMainStartTimestamp", "LoadState"]) if has_systemd() else {}
+    hooks = []
+    for name, hook in sorted(data["hooks"].items()):
+        unit = props.get(f"{HOOK_PREFIX}{name}.service", {})
+        last = unix_time(unit.get("ExecMainStartTimestamp"))
+        result = ("running" if unit.get("ActiveState") == "activating" else None if not last
+                  else "success" if unit.get("Result") == "success" else "failed")
+        if not last and has_systemd():  # systemd forgets a finished one-off service; its journal doesn't
+            runs = run_history(journal_entries({"kind": "timer", "unit": f"{HOOK_PREFIX}{name}.timer", "id": name})[0], 1)
+            if runs:
+                last, result = runs[0]["start"], runs[0]["result"]
+        script = ""
+        if hook.get("kind") == "command":
+            try:
+                script = (HOOK_SCRIPTS / f"{name}.sh").read_text().split("\n", 2)[2].rstrip("\n")
+            except (OSError, IndexError):
+                pass
+        hooks.append({"id": name, "name": hook.get("description") or name, "description": hook.get("description") or "",
+                      "kind": hook.get("kind"), "command": script, "task": hook.get("task"), "taskName": hook.get("taskName"),
+                      "user": hook.get("user") or "root", "allowGet": hook.get("allowGet") is True,
+                      "enabled": hook.get("enabled", True) is not False, "timeLimit": hook.get("timeLimit") or 0,
+                      "urls": hook_urls(data["listener"], hook.get("token", "")), "last": last, "result": result,
+                      "lastCall": calls.get(name)})
+    tasks = [{"id": t["id"], "name": t["name"]} for t in list_tasks()["tasks"]
+             if t["kind"] in ("timer", "usertimer") and t["can"]["run"]] if has_systemd() else []
+    return {"hooks": hooks, "listener": listener_state(), "accounts": task_accounts(), "tasks": tasks,
+            "systemd": has_systemd(), "timezone": server_timezone()}
+
+
+def hook_unit_text(name, hook, command_script):
+    if hook["kind"] == "task":
+        task = hook["task"]
+        if task.startswith("usertimer:"):
+            _, user, unit = task.split(":", 2)
+            start = f"/usr/bin/systemctl --user -M {user}@ start {unit[:-6]}.service"
+        else:
+            start = f"/usr/bin/systemctl start {task.split(':', 1)[1][:-6]}.service"
+        return (f"{TASK_MARK}\n[Unit]\nDescription={hook['description']} (webhook)\n\n[Service]\nType=oneshot\n"
+                + (f"RuntimeMaxSec={hook['timeLimit']}min\n" if hook.get("timeLimit") else "") + f"ExecStart={start}\n")
+    return (f"{TASK_MARK}\n[Unit]\nDescription={hook['description']} (webhook)\n\n[Service]\nType=oneshot\nUser={hook['user']}\n"
+            f"WorkingDirectory=~\n" + (f"RuntimeMaxSec={hook['timeLimit']}min\n" if hook.get("timeLimit") else "")
+            + f"ExecStart=/bin/sh {command_script}\n")
+
+
+def hook_save(request):
+    data = hooks_data()
+    identifier = request.get("id")
+    if identifier:
+        if identifier not in data["hooks"]:
+            raise RuntimeError("That webhook no longer exists. Reload the list.")
+        name, old = identifier, data["hooks"][identifier]
+    else:
+        name, old = request.get("name"), None
+        if not isinstance(name, str) or not TASK_NAME_RE.fullmatch(name):
+            raise RuntimeError("Name it with lowercase letters, numbers and dashes, like deploy-site (up to 40).")
+        if name in data["hooks"]:
+            raise RuntimeError(f"A webhook called {name} already exists.")
+    description = request.get("description") or name
+    if not isinstance(description, str) or len(description) > 200 or re.search(r"[\x00-\x1f%]", description):
+        raise RuntimeError("The description is one line of up to 200 characters, without %.")
+    kind = request.get("kind")
+    limit = request.get("timeLimit", 0)
+    if limit not in TIME_LIMITS:
+        raise RuntimeError("Choose a time limit from the list.")
+    hook = {"description": description, "kind": kind, "allowGet": request.get("allowGet") is True,
+            "enabled": request.get("enabled", True) is not False, "timeLimit": limit,
+            "token": (old or {}).get("token") if old and not request.get("newSecret") else secrets.token_urlsafe(32),
+            "created": (old or {}).get("created") or int(time.time())}
+    command = request.get("command")
+    if kind == "command":
+        if not isinstance(command, str) or not command.strip() or len(command) > 8000 or "\0" in command:
+            raise RuntimeError("Enter the command to run (up to 8000 characters).")
+        user = request.get("user") or "root"
+        if user not in task_accounts():
+            raise RuntimeError("Choose root or one of the accounts listed.")
+        hook["user"] = user
+    elif kind == "task":
+        task = find_task(request.get("task") or "")
+        if task["kind"] not in ("timer", "usertimer") or not task["can"]["run"]:
+            raise RuntimeError("Choose a scheduled task that is a systemd timer.")
+        hook.update(task=task["id"], taskName=task["name"], user="root" if task["kind"] == "timer" else task["user"])
+    else:
+        raise RuntimeError("Choose what the webhook does.")
+    HOOK_SCRIPTS.mkdir(parents=True, exist_ok=True, mode=0o755)
+    script = HOOK_SCRIPTS / f"{name}.sh"
+    if kind == "command":
+        script.write_text(f"#!/bin/sh\n{TASK_MARK} Webhook {name}.\n{command.rstrip()}\n")
+        script.chmod(0o755)
+    else:
+        script.unlink(missing_ok=True)
+    (TASK_UNITS / f"{HOOK_PREFIX}{name}.service").write_text(hook_unit_text(name, hook, script))
+    tool(["systemctl", "daemon-reload"])
+    data["hooks"][name] = hook
+    save_hooks_data(data)
+    what = f"Runs as {hook['user']}:\n{command.rstrip()}" if kind == "command" else f"Starts the scheduled task {hook['taskName']}."
+    log_change(f"webhook {'changed' if old else 'created'}: {description}",
+               what + ("\nA new secret link was made; the old one stopped working." if old and request.get("newSecret") else ""))
+    return {"saved": name}
+
+
+def hook_delete(name):
+    data = hooks_data()
+    hook = data["hooks"].pop(name, None)
+    if not hook:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    tool(["systemctl", "stop", f"{HOOK_PREFIX}{name}.service"])
+    (TASK_UNITS / f"{HOOK_PREFIX}{name}.service").unlink(missing_ok=True)
+    (HOOK_SCRIPTS / f"{name}.sh").unlink(missing_ok=True)
+    tool(["systemctl", "daemon-reload"])
+    save_hooks_data(data)
+    log_change(f"webhook deleted: {hook.get('description') or name}", "Its secret link no longer works.")
+    return {"deleted": name}
+
+
+def hook_set_enabled(name, enabled):
+    data = hooks_data()
+    if name not in data["hooks"]:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    data["hooks"][name]["enabled"] = enabled
+    save_hooks_data(data)
+    log_change(f"webhook {'enabled' if enabled else 'disabled'}: {data['hooks'][name].get('description') or name}",
+               "Calls are accepted again." if enabled else "Calls are refused until it is enabled.")
+    return {"enabled": enabled}
+
+
+def hook_run(name):
+    if name not in hooks_data()["hooks"]:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    done = tool(["systemctl", "start", "--no-block", f"{HOOK_PREFIX}{name}.service"])
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd refused to start it.")
+    log_change(f"webhook run by hand: {name}", f"Started {HOOK_PREFIX}{name}.service from Cockpit.")
+    return {"started": name}
+
+
+def hook_stop(name):
+    done = tool(["systemctl", "stop", f"{HOOK_PREFIX}{name}.service"], timeout=120)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip() or "systemd couldn't stop it.")
+    log_change(f"webhook stopped: {name}", f"Stopped {HOOK_PREFIX}{name}.service.")
+    return {"stopped": name}
+
+
+def hook_output(name, invocation=None):
+    if invocation is not None and not INVOCATION_RE.fullmatch(invocation):
+        raise RuntimeError("Invalid run.")
+    if name not in hooks_data()["hooks"]:
+        raise RuntimeError("That webhook no longer exists. Reload the list.")
+    task = {"kind": "timer", "unit": f"{HOOK_PREFIX}{name}.timer", "id": name}
+    entries, units = journal_entries(task)
+    runs = run_history(entries)
+    chosen = invocation or (runs[0]["id"] if runs else None)
+    lines = [f"{datetime.datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S')}  {e['MESSAGE']}"
+             for at, inv, e in entries if not chosen or inv == chosen]
+    calls = hook_calls().get(f"{name}:log", [])
+    return {"unit": units[0], "runs": runs, "run": chosen, "text": "\n".join(lines[-300:]) or "No output recorded yet.",
+            "calls": calls[-20:][::-1]}
+
+
+def listener_save(request):
+    data = hooks_data()
+    port = request.get("port")
+    if not isinstance(port, int) or not 1024 <= port <= 65535 or port == 9090:
+        raise RuntimeError("Choose a port from 1024 to 65535 (not 9090, which Cockpit uses).")
+    tls = request.get("tls", True) is not False
+    if tls and not cockpit_certificate():
+        raise RuntimeError("Cockpit's certificate wasn't found in /etc/cockpit/ws-certs.d, so HTTPS can't be used.")
+    binds = valid_binds(request.get("binds"))
+    enabled = request.get("enabled") is True
+    if enabled and systemctl("is-active", f"{LISTENER_UNIT}.service") != "active":
+        with socket.socket(socket.AF_INET6 if ipv6_available() else socket.AF_INET) as probe:
+            if probe.family == socket.AF_INET6:
+                probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            try:
+                probe.bind((any_address(), port))
+            except OSError:
+                raise RuntimeError(f"Port {port} is already in use by another program.") from None
+    data["listener"] = {"enabled": enabled, "port": port, "tls": tls, "binds": binds}
+    save_hooks_data(data)
+    unit = TASK_UNITS / f"{LISTENER_UNIT}.service"
+    if enabled:
+        unit.write_text(LISTENER_SERVICE)
+        tool(["systemctl", "daemon-reload"])
+        tool(["systemctl", "enable", f"{LISTENER_UNIT}.service"])
+        done = tool(["systemctl", "restart", f"{LISTENER_UNIT}.service"])
+        if done.returncode:
+            raise RuntimeError(done.stderr.strip() or "The listener didn't start.")
+    else:
+        tool(["systemctl", "disable", "--now", f"{LISTENER_UNIT}.service"])
+        unit.unlink(missing_ok=True)
+        tool(["systemctl", "daemon-reload"])
+    where = "all addresses" if binds == ["all"] else ", ".join(b.split(":", 1)[1] for b in binds)
+    log_change(f"webhook listener {'turned on' if enabled else 'turned off'}",
+               f"{'HTTPS' if tls else 'HTTP'} on port {port}, accepting calls on {where}." if enabled else "No webhook calls are accepted.")
+    time.sleep(1)
+    return listener_state()
+
+
+def record_call(name, address, code):
+    """Keep the last call of each webhook, and a short log of recent calls, for the page."""
+    with open(STATE / "webhook-calls.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        calls = hook_calls()
+        entry = {"at": int(time.time()), "from": address, "code": code}
+        if code in (202, 409):
+            calls[name] = entry
+        calls.setdefault(f"{name}:log", []).append(entry)
+        calls[f"{name}:log"] = calls[f"{name}:log"][-50:]
+        write_json(HOOK_CALLS, calls)
+
+
+def webhook_serve():
+    """The listener (run by its systemd service). It only checks the secret and starts the webhook's
+    service; the work itself runs as that service, with its own account and journal."""
+    import hmac
+    import http.server
+    import ssl
+    import threading
+
+    settings = hooks_data()["listener"]
+    started_at = {}
+    guard = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "cockpit-settings-webhook"
+        sys_version = ""
+        timeout = 15
+
+        def reply(self, code, status):
+            body = json.dumps({"status": status}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def handle_call(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 1024 * 1024:
+                return self.reply(413, "too large")
+            if length:
+                self.rfile.read(length)  # accepted and ignored: the webhook doesn't read the body
+            match = re.fullmatch(r"/hook/([A-Za-z0-9_-]{32,64})/?", self.path.split("?", 1)[0])
+            hooks = hooks_data()["hooks"]
+            found = None
+            if match:
+                for name, hook in hooks.items():
+                    if hmac.compare_digest(str(hook.get("token", "")), match[1]):
+                        found = name
+            if not found:
+                time.sleep(1)  # slows guessing
+                return self.reply(404, "not found")
+            hook = hooks[found]
+            if hook.get("enabled", True) is False:
+                record_call(found, self.client_address[0], 403)
+                return self.reply(403, "disabled")
+            if method == "GET" and hook.get("allowGet") is not True:
+                record_call(found, self.client_address[0], 405)
+                return self.reply(405, "use POST")
+            unit = f"{HOOK_PREFIX}{found}.service"
+            with guard:
+                if time.time() - started_at.get(found, 0) < 2:
+                    record_call(found, self.client_address[0], 429)
+                    return self.reply(429, "too many calls; wait a moment")
+                if systemctl("is-active", unit) in ("activating", "active", "reloading"):
+                    record_call(found, self.client_address[0], 409)
+                    return self.reply(409, "already running")
+                started_at[found] = time.time()
+            done = subprocess.run(["systemctl", "start", "--no-block", unit], capture_output=True, text=True, timeout=30)
+            if done.returncode:
+                record_call(found, self.client_address[0], 500)
+                return self.reply(500, "couldn't start")
+            record_call(found, self.client_address[0], 202)
+            print(f"{found}: started by a call from {self.client_address[0]}", flush=True)
+            return self.reply(202, "started")
+
+        def do_POST(self):
+            self.handle_call("POST")
+
+        def do_GET(self):
+            self.handle_call("GET")
+
+        def log_message(self, fmt, *args):
+            pass
+
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def __init__(self, address, device=None):
+            self.device = device
+            self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+            super().__init__(address, Handler, bind_and_activate=False)
+            if address[0] == "::":
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if device:
+                self.socket.setsockopt(socket.SOL_SOCKET, 25, device.encode())  # SO_BINDTODEVICE
+            self.server_bind()
+            self.server_activate()
+
+    servers = []
+    if settings["binds"] == ["all"]:
+        servers.append(Server((any_address(), settings["port"])))
+    else:
+        for bind in settings["binds"]:
+            kind, _, value = bind.partition(":")
+            servers.append(Server((any_address(), settings["port"]), device=value) if kind == "iface"
+                           else Server((value, settings["port"])))
+    if settings["tls"]:
+        cert, key = cockpit_certificate() or (None, None)
+        if not cert:
+            raise RuntimeError("Cockpit's certificate wasn't found, so HTTPS can't be served.")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        for server in servers:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+    where = "all addresses" if settings["binds"] == ["all"] else ", ".join(settings["binds"])
+    print(f"Listening for webhook calls ({'HTTPS' if settings['tls'] else 'HTTP'}) on port {settings['port']}, {where}.", flush=True)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+
 def main(args):
     if args in (["extract"], ["configuration"]):
         print(json.dumps(generate_extract(detailed=args == ["configuration"])))
@@ -2322,6 +2881,24 @@ def main(args):
         print(json.dumps(list_tasks()))
     elif len(args) == 3 and args[0] == "task-output":
         print(json.dumps(task_output(args[1], args[2])))
+    elif args == ["hooks"]:
+        print(json.dumps(list_hooks()))
+    elif args == ["webhook-serve"]:
+        webhook_serve()
+    elif len(args) == 2 and args[0] in ("hook-run", "hook-stop", "hook-delete", "hook-enable", "hook-disable", "hook-output") \
+            and TASK_NAME_RE.fullmatch(args[1]):
+        action = {"hook-run": hook_run, "hook-stop": hook_stop, "hook-delete": hook_delete, "hook-output": hook_output,
+                  "hook-enable": lambda n: hook_set_enabled(n, True), "hook-disable": lambda n: hook_set_enabled(n, False)}
+        print(json.dumps(action[args[0]](args[1])))
+    elif len(args) == 3 and args[0] == "hook-output" and TASK_NAME_RE.fullmatch(args[1]):
+        print(json.dumps(hook_output(args[1], args[2])))
+    elif args in (["hook-save"], ["listener-save"]):
+        request = json.loads(sys.stdin.read(64 * 1024) or "{}")
+        if not isinstance(request, dict):
+            raise RuntimeError("Invalid request.")
+        print(json.dumps(hook_save(request) if args == ["hook-save"] else listener_save(request)))
+    elif len(args) == 2 and args[0] == "task-restore":
+        print(json.dumps(restore_schedule(args[1])))
     elif args == ["task-watch"]:
         print(json.dumps(task_watch()))
     elif args == ["task-alerts-test"]:

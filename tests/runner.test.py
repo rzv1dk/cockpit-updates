@@ -361,3 +361,26 @@ with tempfile.TemporaryDirectory() as units:
     assert oct(m.TASK_ALERTS.stat().st_mode & 0o777) == "0o600", "the token file is private"
     assert m.save_alerts({"enabled": True, "url": "https://ntfy.example/topic"})["hasToken"], "a blank token keeps the saved one"
 print("Run history, task options and alert settings tests passed.")
+
+# Webhooks: where the listener may accept calls, the services it starts, and the links it shows.
+m.network_choices = lambda: [{"interface": "lo", "addresses": ["127.0.0.1"], "up": True},
+                             {"interface": "tailscale0", "addresses": ["100.64.0.5", "fd7a::5"], "up": True}]
+assert m.valid_binds(["iface:tailscale0", "addr:127.0.0.1", "iface:tailscale0"]) == ["addr:127.0.0.1", "iface:tailscale0"]
+assert m.valid_binds(["all", "iface:lo"]) == ["all"]
+for bad in ([], ["iface:eth9"], ["addr:10.0.0.1"], ["tailscale0"], "all"):
+    try:
+        m.valid_binds(bad)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"{bad} should be refused")
+assert m.bind_addresses(["iface:tailscale0"]) == ["100.64.0.5", "fd7a::5"] and m.bind_addresses(["all"]) is None
+urls = m.hook_urls({"tls": True, "port": 9091, "binds": ["iface:tailscale0"]}, "T" * 43)
+assert urls == ["https://100.64.0.5:9091/hook/" + "T" * 43, "https://[fd7a::5]:9091/hook/" + "T" * 43], urls
+text = m.hook_unit_text("x", {"kind": "command", "description": "Deploy", "user": "tester", "timeLimit": 15}, Path("/etc/cockpit-settings/webhooks/x.sh"))
+assert "User=tester" in text and "RuntimeMaxSec=15min" in text and "ExecStart=/bin/sh /etc/cockpit-settings/webhooks/x.sh" in text
+text = m.hook_unit_text("y", {"kind": "task", "description": "Trim", "task": "usertimer:tester:podman-auto-update.timer"}, None)
+assert "ExecStart=/usr/bin/systemctl --user -M tester@ start podman-auto-update.service" in text and "User=" not in text
+text = m.hook_unit_text("z", {"kind": "task", "description": "Trim", "task": "timer:fstrim.timer"}, None)
+assert "ExecStart=/usr/bin/systemctl start fstrim.service" in text
+print("Webhook binding, link and unit tests passed.")
