@@ -20,7 +20,7 @@ here = Path(__file__).resolve().parents[1]
 script = here / "install-all.sh"
 assert os.geteuid() == 0, "run as root, in a disposable environment"
 USER = "ia-test-user"
-REPOS = ("cockpit-media-manager", "cockpit-storage-console", "cockpit-cloud-sync", "cockpit-settings", "cockpit-network", "cockpit-scheduled-tasks", "cockpit-webhooks")
+REPOS = ("cockpit-media-manager", "cockpit-storage-console", "cockpit-cloud-sync", "cockpit-updates", "cockpit-network", "cockpit-scheduled-tasks", "cockpit-webhooks")
 
 
 def archive(path, top, files, extra=None):
@@ -70,9 +70,9 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
             "src/manifest.json": "{}", "src/app.js": f'const STORAGE_CONSOLE_VERSION = "{code}";\n', "install.sh": sc_installer(code, "source")})
         archive(base / "cockpit-cloud-sync/source.tar.gz", "cockpit-cloud-sync-main", {
             "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "cloud-sync-run": "#!/bin/bash\n", "tests/x.js": "//"})
-        archive(base / "cockpit-settings/source.tar.gz", "cockpit-settings-main", {
+        archive(base / "cockpit-updates/source.tar.gz", "cockpit-updates-main", {
             "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "updater.py": "#",
-            "cockpit-settings-runner": "#!/usr/bin/python3\n", "test-runner.py": "#", "install-all.sh": f"#!/bin/sh\n# main {code}\n"})
+            "cockpit-updates-runner": "#!/usr/bin/python3\n", "test-runner.py": "#", "install-all.sh": f"#!/bin/sh\n# main {code}\n"})
         archive(base / "cockpit-scheduled-tasks/source.tar.gz", "cockpit-scheduled-tasks-main", {
             "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "webhooks.html": "<!DOCTYPE html>", "tests/x.js": "//",
             "cockpit-scheduled-tasks-runner": "#!/usr/bin/python3\n"})
@@ -96,10 +96,10 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
         archive(cs / f"cockpit-cloud-sync-{tag}.tar.gz", "cockpit-cloud-sync",
                 {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "cloud-sync-run": "#!/bin/bash\n"}, extra=broken)
         sums(cs, f"cockpit-cloud-sync-{tag}.tar.gz")
-        sy = base / "cockpit-settings"
-        archive(sy / f"cockpit-settings-{tag}.tar.gz", "cockpit-settings",
-                {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "cockpit-settings-runner": "#!/usr/bin/python3\n"})
-        sums(sy, f"cockpit-settings-{tag}.tar.gz")
+        sy = base / "cockpit-updates"
+        archive(sy / f"cockpit-updates-{tag}.tar.gz", "cockpit-updates",
+                {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "cockpit-updates-runner": "#!/usr/bin/python3\n"})
+        sums(sy, f"cockpit-updates-{tag}.tar.gz")
         st = base / "cockpit-scheduled-tasks"
         archive(st / f"cockpit-scheduled-tasks-{tag}.tar.gz", "cockpit-scheduled-tasks",
                 {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "webhooks.html": "<!DOCTYPE html>",
@@ -133,7 +133,7 @@ def run(base, root, *args, as_user=None):
 
 def run_logs(root):
     """The runs kept for Updates' Logs page: {id: (record, log text)}."""
-    logs = root / "var/log/cockpit-settings"
+    logs = root / "var/log/cockpit-updates"
     found = {}
     for record in sorted(logs.glob("*.json")) if logs.exists() else []:
         assert re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", record.stem), record.name
@@ -157,8 +157,8 @@ try:
         base, root = Path(folder) / "releases", Path(folder) / "root"
         root.mkdir()
         os.chmod(folder, 0o755)
-        runner = root / "usr/local/sbin/cockpit-settings-runner"
-        everything = {"media-manager", "storage-console", "cloud-sync", "settings", "network", "scheduled-tasks", "webhooks"}
+        runner = root / "usr/local/sbin/cockpit-updates-runner"
+        everything = {"media-manager", "storage-console", "cloud-sync", "updates", "network", "scheduled-tasks", "webhooks"}
 
         # Settings was called System: an old copy, helper and schedule are left from it.
         old_copy = data / "cockpit-system"
@@ -188,9 +188,9 @@ try:
         assert len(logs) == 1, logs
         record, text = next(iter(logs.values()))
         assert record["action"] == "Plugins: install or update all" and record["status"] == "ok", record
-        assert record["started"] <= record["finished"] and "Cockpit now loads" in text and "== settings" in text
+        assert record["started"] <= record["finished"] and "Cockpit now loads" in text and "== updates" in text
         assert "This run's log is kept in Updates, Logs" in done.stdout
-        assert not (data / "cockpit-settings/cockpit-settings-runner").exists() and runner.stat().st_mode & 0o777 == 0o755
+        assert not (data / "cockpit-updates/cockpit-updates-runner").exists() and runner.stat().st_mode & 0o777 == 0o755
         net_runner = root / "usr/local/sbin/cockpit-network-runner"
         assert not (data / "cockpit-network/cockpit-network-runner").exists() and net_runner.stat().st_mode & 0o777 == 0o755
         assert not (data / "tailscale").exists(), "the old Tailscale plugin is replaced"
@@ -198,7 +198,7 @@ try:
         assert wh_runner.stat().st_mode & 0o777 == 0o755 and not (data / "cockpit-webhooks/cockpit-webhooks-runner").exists()
         st_runner = root / "usr/local/sbin/cockpit-scheduled-tasks-runner"
         assert st_runner.stat().st_mode & 0o777 == 0o755 and (data / "cockpit-scheduled-tasks/webhooks.html").exists()
-        for path in (data / "cloud-sync", data / "cloud-sync/app.js", data / "cockpit-settings"):
+        for path in (data / "cloud-sync", data / "cloud-sync/app.js", data / "cockpit-updates"):
             assert path.stat().st_uid == pwd.getpwnam(USER).pw_uid, f"{path} must belong to the user"
 
         # Running again changes nothing.
@@ -212,12 +212,12 @@ try:
         assert newer.stdout.count("installing 1.1.0 from the main branch") == 7, newer.stdout
         assert loads(newer) == dict.fromkeys(everything, "1.1.0"), newer.stdout
         assert newer.calls[0].startswith(f"media-manager-source --user {USER} --from ") and newer.calls[1] == "storage-console-source "
-        assert not (data / "cloud-sync/tests").exists() and not (data / "cockpit-settings/test-runner.py").exists(), "only plugin files"
+        assert not (data / "cloud-sync/tests").exists() and not (data / "cockpit-updates/test-runner.py").exists(), "only plugin files"
         assert (data / "cockpit-network/network.js").exists() and not (data / "cockpit-network/tests").exists()
         # The installer keeps a root-owned copy of itself for Settings' Update all button.
         helper = root / "usr/local/sbin/cockpit-plugins-update"
         assert helper.read_text() == "#!/bin/sh\n# main 1.1.0\n" and helper.stat().st_mode & 0o777 == 0o755
-        assert not (data / "cockpit-settings/install-all.sh").exists()
+        assert not (data / "cockpit-updates/install-all.sh").exists()
 
         # A newer release wins over older code.
         publish(base, release="1.2.0", code="1.1.0")
@@ -226,13 +226,13 @@ try:
         # A release without files falls back to the code; a failed checksum never does.
         publish(base, release="1.3.0", code="1.3.0", skip_assets=("cockpit-cloud-sync",))
         step = run(base, root, "--user", USER, "--only", "cloud-sync,system")  # the old name still works
-        assert "the release has no installable files" in step.stdout and loads(step) == {"cloud-sync": "1.3.0", "settings": "1.3.0"}, step.stdout
+        assert "the release has no installable files" in step.stdout and loads(step) == {"cloud-sync": "1.3.0", "updates": "1.3.0"}, step.stdout
         publish(base, release="1.4.0", code="1.3.0")
         tampered = base / "cockpit-cloud-sync/cockpit-cloud-sync-v1.4.0.tar.gz"
         tampered.write_bytes(tampered.read_bytes() + b"x")
         bad = run(base, root, "--user", USER)
         assert bad.returncode == 1 and "checksum check failed" in bad.stdout and "Failed: cloud-sync" in bad.stdout, bad.stdout
-        assert "from the main branch" not in bad.stdout and loads(bad)["cloud-sync"] == "1.3.0" and loads(bad)["settings"] == "1.4.0"
+        assert "from the main branch" not in bad.stdout and loads(bad)["cloud-sync"] == "1.3.0" and loads(bad)["updates"] == "1.4.0"
         failed = [record for record, text in run_logs(root).values() if record["status"] == "failed"]
         assert len(failed) == 1 and failed[0]["error"].startswith("See the log"), failed
 
@@ -304,7 +304,7 @@ try:
         assert run(base, root, "--user", USER).returncode == 0
         # A Disable override left by Settings is cleared with the plugin; an unrelated override stays.
         (root / "etc/cockpit").mkdir(parents=True, exist_ok=True)
-        (root / "etc/cockpit/cloud-sync.override.json").write_text('{"conditions": [{"path-exists": "/nonexistent/disabled-by-cockpit-settings"}]}')
+        (root / "etc/cockpit/cloud-sync.override.json").write_text('{"conditions": [{"path-exists": "/nonexistent/disabled-by-cockpit-updates"}]}')
         (root / "etc/cockpit/storage-console.override.json").write_text('{"menu": {"index": {"order": 5}}}')
         # Updating Settings alone also brings Scheduled Tasks (first) when Settings' old tasks or webhooks are set up.
         (root / "etc/cockpit-settings/tasks").mkdir(parents=True, exist_ok=True)
@@ -312,7 +312,7 @@ try:
         (root / "etc/cockpit-scheduled-tasks/webhooks.json").write_text("{}")  # left by Scheduled Tasks 1.0
         both = run(base, root, "--user", USER, "--only", "settings")
         out = both.stdout
-        assert both.returncode == 0 and out.index("== webhooks") < out.index("== scheduled-tasks") < out.index("== settings"), out
+        assert both.returncode == 0 and out.index("== webhooks") < out.index("== scheduled-tasks") < out.index("== updates"), out
         only_tasks = run(base, root, "--user", USER, "--only", "scheduled-tasks")
         assert only_tasks.stdout.index("== webhooks") < only_tasks.stdout.index("== scheduled-tasks"), only_tasks.stdout
         (root / "etc/cockpit-scheduled-tasks/webhooks.json").unlink()
@@ -323,22 +323,22 @@ try:
         one = run(base, root, "--user", USER, "--remove", "tailscale")  # the old name still works
         assert one.returncode == 0 and one.calls == [], one.stdout + str(one.calls)
         assert "== removing network" in one.stdout and one.stdout.count("== removing") == 1, one.stdout
-        assert not (data / "cockpit-network").exists() and not net_runner.exists() and (data / "cloud-sync").exists() and (data / "cockpit-settings").exists() and runner.exists()
+        assert not (data / "cockpit-network").exists() and not net_runner.exists() and (data / "cloud-sync").exists() and (data / "cockpit-updates").exists() and runner.exists()
         assert run(base, root, "--user", USER, "--only", "network").returncode == 0
         removed = run(base, root, "--user", USER, "--remove", "media-manager,storage-console,cloud-sync,settings,network,scheduled-tasks,webhooks")
         assert removed.returncode == 0, removed.stdout + removed.stderr
         assert removed.calls == [f"media-manager-uninstall --uninstall --user {USER}", "storage-console-source --uninstall"], removed.calls
         # Remove deletes: the plugins' files and their update backups, Settings' helper and schedule,
         # Media Manager's releases and update helper. Settings and data are other files and stay.
-        for gone in (data / "cloud-sync", data / "cloud-sync-backups", data / "cockpit-settings", data / "cockpit-settings-backups",
+        for gone in (data / "cloud-sync", data / "cloud-sync-backups", data / "cockpit-updates", data / "cockpit-updates-backups",
                      data / "cockpit-network", net_runner, data / "cockpit-scheduled-tasks", st_runner, data / "cockpit-webhooks", wh_runner,
                      runner, root / "opt/cockpit-media-manager"):
             assert not gone.exists() and not gone.is_symlink(), f"{gone} was not deleted"
-        assert any((root / "var/log/cockpit-settings").glob("*.log")), "logs are kept"
+        assert any((root / "var/log/cockpit-updates").glob("*.log")), "logs are kept"
         assert not (root / "etc/cockpit/cloud-sync.override.json").exists()
         assert (root / "etc/cockpit/storage-console.override.json").exists(), "the administrator's own override stays"
-        assert "Removed: media-manager storage-console cloud-sync webhooks scheduled-tasks network settings" in removed.stdout
-        assert any(record["action"] == "Plugins: remove media-manager, storage-console, cloud-sync, webhooks, scheduled-tasks, network, settings"
+        assert "Removed: media-manager storage-console cloud-sync webhooks scheduled-tasks network updates" in removed.stdout
+        assert any(record["action"] == "Plugins: remove media-manager, storage-console, cloud-sync, webhooks, scheduled-tasks, network, updates"
                    for record, _ in run_logs(root).values())
         again = run(base, root, "--user", USER, "--remove", "cloud-sync")
         assert again.returncode == 0, "removing something already removed is fine"

@@ -360,7 +360,7 @@ function overview(d) {
             h("p", { class: "help" }, "Routine updates use apt-get upgrade without package removals. Release upgrades are separate and are never scheduled."))),
         tasksSummary(), extractPanel(d),
         typeof PluginUpdate === "undefined" ? null : panel("Updates version", PluginUpdate.panel({ name: "Updates",
-            repo: "rzv1dk/cockpit-settings", installer: "settings", version: VERSION, versionFile: "VERSION" })),
+            repo: "rzv1dk/cockpit-updates", installer: "updates", version: VERSION, versionFile: "VERSION" })),
         h("p", { class: "help" }, "The other plugins are checked and updated on ", h("a", { href: "#/plugins", onclick: e => { e.preventDefault(); cockpit.location.go(["plugins"]) } }, "Plugins"), ".")];
 }
 function tasksSummary() {
@@ -415,7 +415,7 @@ function schedulePage(d) {
             h("div", { class: "row mt" },
                 button(d.schedule.enabled ? "Change schedule" : "Enable schedule", scheduleEnable, { disabled: d.version !== VERSION || !["debian", "ubuntu"].includes(d.os.id) || state.busy || !!d.schedule.error }),
                 d.schedule.enabled ? button("Disable schedule", scheduleDisable, { disabled: d.version !== VERSION || state.busy }) : null),
-            h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-settings entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
+            h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-updates entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
 }
 /* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
 const FEED_SOURCES = { all: "All sources", changes: "Changes in Updates and the other plugins", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",
@@ -912,7 +912,7 @@ function pluginsPage() {
         cockpitPagesPanel(),
         otherPluginsPanel(),
         state.plugins && !canInstall
-            ? banner("info", "To update plugins from this page, run the installer once on the server: curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user YOUR-NAME. It installs the Update all helper at ", SYS.INSTALL_ALL, ".") : null,
+            ? banner("info", "To update plugins from this page, run the installer once on the server: curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-updates/main/install-all.sh | sudo sh -s -- --user YOUR-NAME. It installs the Update all helper at ", SYS.INSTALL_ALL, ".") : null,
         state.admin !== true && canInstall ? banner("warn", "Turn on administrative access in Cockpit's top bar to install updates.") : null];
 }
 

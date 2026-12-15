@@ -3,13 +3,13 @@
 # Media Manager, Storage Console, Cloud Sync, Webhooks, Scheduled Tasks, Network (with Tailscale) and Settings. Running it again updates
 # whatever is out of date; settings, jobs, media and logs are never touched.
 #
-#   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/install-all.sh | sudo sh -s -- --user NAME
+#   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-updates/main/install-all.sh | sudo sh -s -- --user NAME
 #
 # --user NAME   the Cockpit account you sign in with (default: the sudo user). Cloud Sync
 #               and Settings are installed for this account; Media Manager's background
 #               services run as it.
-# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,webhooks,scheduled-tasks,network,settings
-#               (old names still work: system for settings, tailscale for network)
+# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,webhooks,scheduled-tasks,network,updates
+#               (old names still work: settings and system for updates, tailscale for network)
 # --skip LIST   all except these
 # --no-deps     don't install packages with apt (Cockpit, Python, ffmpeg and so on)
 # --remove LIST remove these plugins instead (see "Removing" below); settings and data stay
@@ -21,7 +21,7 @@
 set -eu
 
 OWNER="rzv1dk"
-ALL="media-manager storage-console cloud-sync webhooks scheduled-tasks network settings"
+ALL="media-manager storage-console cloud-sync webhooks scheduled-tasks network updates"
 user="${SUDO_USER:-}" only="" skip="" deps=1 remove=""
 # Test hooks only: read releases from a local folder and install under a prefix.
 RELEASES="${INSTALL_ALL_TEST_RELEASES:-}"
@@ -76,7 +76,7 @@ install_notify() {
 }
 
 # Settings was called System, and Network was Tailscale, before they were renamed; accept the old names.
-renamed() { printf '%s' "$1" | tr ',' '\n' | sed 's/^system$/settings/; s/^tailscale$/network/' | tr '\n' ',' | sed 's/,$//'; }
+renamed() { printf '%s' "$1" | tr ',' '\n' | sed 's/^system$/updates/; s/^settings$/updates/; s/^tailscale$/network/' | tr '\n' ',' | sed 's/,$//'; }
 only=$(renamed "$only") skip=$(renamed "$skip")
 for name in $(printf '%s' "$only,$skip" | tr ',' ' '); do
     case " $ALL " in *" $name "*) ;; *) die "unknown plugin: $name (choose from: $ALL)" ;; esac
@@ -98,10 +98,10 @@ if [ -z "$remove" ]; then
     if [ -e "$ROOT/etc/systemd/system/cockpit-settings-webhooks.service" ] || [ -e "$ROOT/etc/cockpit-settings/webhooks.json" ] ||
        [ -e "$ROOT/etc/systemd/system/cockpit-scheduled-tasks-webhooks.service" ] || [ -e "$ROOT/etc/cockpit-scheduled-tasks/webhooks.json" ]; then
         case " $selected " in *" scheduled-tasks "*) add_first webhooks scheduled-tasks ;; esac
-        case " $selected " in *" settings "*) add_first webhooks settings ;; esac
+        case " $selected " in *" updates "*) add_first webhooks updates ;; esac
     fi
     if [ -e "$ROOT/etc/systemd/system/cockpit-settings-task-watch.timer" ] || [ -d "$ROOT/etc/cockpit-settings/tasks" ]; then
-        case " $selected " in *" settings "*) add_first scheduled-tasks settings ;; esac
+        case " $selected " in *" updates "*) add_first scheduled-tasks updates ;; esac
     fi
 fi
 
@@ -226,10 +226,10 @@ finish_cloud_sync() {
     fi
 }
 
-do_settings() {
+do_updates() {
     tag=$1
-    per_user_archive cockpit-settings "$tag" "cockpit-settings-$tag.tar.gz" cockpit-settings || return
-    finish_settings "$TMP/cockpit-settings/x/cockpit-settings"
+    per_user_archive cockpit-updates "$tag" "cockpit-updates-$tag.tar.gz" cockpit-updates || return
+    finish_updates "$TMP/cockpit-updates/x/cockpit-updates"
 }
 
 do_webhooks() {
@@ -309,29 +309,35 @@ finish_network() {
     fi
 }
 
-finish_settings() {
+finish_updates() {
     stage=$1
-    [ -f "$stage/cockpit-settings-runner" ] || { say "  cockpit-settings-runner is missing"; return 1; }
+    [ -f "$stage/cockpit-updates-runner" ] || { say "  cockpit-updates-runner is missing"; return 1; }
     # The interface goes in first: if that fails, the helper it talks to is unchanged.
-    mv "$stage/cockpit-settings-runner" "$TMP/settings-runner" || return 1
+    mv "$stage/cockpit-updates-runner" "$TMP/updates-runner" || return 1
     if [ -f "$stage/cockpit-notify" ]; then mv "$stage/cockpit-notify" "$TMP/cockpit-notify" || return 1; fi
-    user_install "$stage" cockpit-settings || return 1
+    redirect=""
+    if [ -d "$stage/redirect" ]; then mv "$stage/redirect" "$TMP/updates-redirect" || return 1; redirect="$TMP/updates-redirect"; fi
+    user_install "$stage" cockpit-updates || return 1
     install -d -m 0755 "$ROOT/usr/local/sbin" || return 1
-    install -m 0755 "$TMP/settings-runner" "$ROOT/usr/local/sbin/cockpit-settings-runner.new" || return 1
-    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-settings-runner.new" || return 1; fi
-    mv "$ROOT/usr/local/sbin/cockpit-settings-runner.new" "$ROOT/usr/local/sbin/cockpit-settings-runner" || return 1
+    install -m 0755 "$TMP/updates-runner" "$ROOT/usr/local/sbin/cockpit-updates-runner.new" || return 1
+    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-updates-runner.new" || return 1; fi
+    mv "$ROOT/usr/local/sbin/cockpit-updates-runner.new" "$ROOT/usr/local/sbin/cockpit-updates-runner" || return 1
+    move_from_old_name || return 1
     install_notify || return 1
-    move_from_old_name
+    # Updates was called Settings (package cockpit-settings) before 0.12.0: the old copy goes, and a small
+    # page in its place sends old links and bookmarks (/cockpit-updates/...) to Updates.
+    delete_from_account cockpit-settings || return 1
+    if [ -n "$redirect" ]; then user_install "$redirect" cockpit-settings || return 1; fi
 }
 
-# Settings was called System (package cockpit-system) before it was renamed. Carry its
-# schedule, logs, web ports redirect and Disable overrides over, then delete the old copy.
+# Updates was called Settings (cockpit-settings), and System (cockpit-system) before that. Carry its
+# schedule, logs, notifications, web ports redirect and Disable overrides over, then delete the old copy.
 move_from_old_name() {
     if [ -z "$ROOT" ]; then
-        if out=$("$ROOT/usr/local/sbin/cockpit-settings-runner" migrate 2>&1); then
-            printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  moved over from System: $out"
+        if out=$("$ROOT/usr/local/sbin/cockpit-updates-runner" migrate 2>&1); then
+            printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  moved over from the earlier names: $out"
         else
-            say "  could not move everything over from System: $out"; return 1
+            say "  could not move everything over from the earlier names: $out"; return 1
         fi
     fi
     delete_from_account cockpit-system || return 1
@@ -381,7 +387,7 @@ source_version() { # plugin source-folder
 }
 
 package_id() {
-    case "$1" in media-manager) echo disk-usage ;; settings) echo cockpit-settings ;; network) echo cockpit-network ;;
+    case "$1" in media-manager) echo disk-usage ;; updates) echo cockpit-updates ;; network) echo cockpit-network ;;
         scheduled-tasks) echo cockpit-scheduled-tasks ;; webhooks) echo cockpit-webhooks ;; *) echo "$1" ;; esac
 }
 
@@ -473,9 +479,10 @@ from_source() { # plugin source-folder version
         cloud-sync)
             stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
-        settings)
-            stage_files "$2" "$TMP/settings-stage" cockpit-kit.js plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner cockpit-notify || return 1
-            finish_settings "$TMP/settings-stage" ;;
+        updates)
+            stage_files "$2" "$TMP/updates-stage" cockpit-kit.js plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION cockpit-updates-runner cockpit-notify || return 1
+            if [ -d "$2/redirect" ]; then stage_files "$2/redirect" "$TMP/updates-stage/redirect" manifest.json index.html plugins.html settings.html updates.html logs.html redirect.js || return 1; fi
+            finish_updates "$TMP/updates-stage" ;;
         webhooks)
             stage_files "$2" "$TMP/webhooks-stage" cockpit-kit.js plugin-update.js webhooks-system.js app.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-webhooks-runner || return 1
@@ -508,8 +515,10 @@ delete_from_account() { # package-folder-name: the folder and its update backups
 # A plugin that is removed no longer needs Settings' Disable override.
 forget_override() { # package-folder-name
     file="$ROOT/etc/cockpit/$1.override.json"
-    if [ -f "$file" ] && grep -Eq 'disabled-by-cockpit-(settings|system)' "$file"; then
-        if [ -f "$ROOT/var/lib/cockpit-settings/page-overrides/$1.override.json" ]; then
+    if [ -f "$file" ] && grep -Eq 'disabled-by-cockpit-(updates|settings|system)' "$file"; then
+        if [ -f "$ROOT/var/lib/cockpit-updates/page-overrides/$1.override.json" ]; then
+            mv "$ROOT/var/lib/cockpit-updates/page-overrides/$1.override.json" "$file"
+        elif [ -f "$ROOT/var/lib/cockpit-settings/page-overrides/$1.override.json" ]; then
             mv "$ROOT/var/lib/cockpit-settings/page-overrides/$1.override.json" "$file"
         else
             rm -f "$file"
@@ -575,7 +584,8 @@ remove_plugin() { # plugin
             forget_override cockpit-network
             forget_override tailscale
             say "  The firewall, port forwarding, proxies and Tailscale keep running as they are; their settings are kept in /etc/cockpit-network." ;;
-        settings)
+        updates)
+            delete_from_account cockpit-updates || return 1
             delete_from_account cockpit-settings || return 1
             delete_from_account cockpit-system || return 1
             # Units left from before Scheduled Tasks took them over still run this helper: turn them off with it.
@@ -587,13 +597,15 @@ remove_plugin() { # plugin
                     say "  turned off $unit"
                 fi
             done
-            for path in "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/usr/local/sbin/cockpit-notify" "$ROOT/etc/cron.d/cockpit-settings" \
+            for path in "$ROOT/usr/local/sbin/cockpit-updates-runner" "$ROOT/usr/local/sbin/cockpit-settings-runner" "$ROOT/usr/local/sbin/cockpit-notify" \
+                "$ROOT/etc/cron.d/cockpit-updates" "$ROOT/etc/cron.d/cockpit-settings" \
                 "$ROOT/usr/local/sbin/cockpit-system-runner" "$ROOT/etc/cron.d/cockpit-system"; do
                 if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
             done
+            forget_override cockpit-updates
             forget_override cockpit-settings
             forget_override cockpit-system
-            say "  Settings' logs and settings are kept. To install it again, run this installer from the command line." ;;
+            say "  Updates' logs and settings are kept. To install it again, run this installer from the command line." ;;
     esac
 }
 
@@ -645,7 +657,7 @@ run_all() {
             media-manager) step=do_media_manager ;;
             storage-console) step=do_storage_console ;;
             cloud-sync) step=do_cloud_sync ;;
-            settings) step=do_settings ;;
+            updates) step=do_updates ;;
             webhooks) step=do_webhooks ;;
             scheduled-tasks) step=do_scheduled_tasks ;;
             network) step=do_network ;;
@@ -671,7 +683,7 @@ run_all() {
     # Keep a root-owned copy of this installer for Settings' Plugins page (Update all), taken
     # from the Settings repository's main branch like the script itself.
     self_install() {
-        src=$(source_tree cockpit-settings) || return 0
+        src=$(source_tree cockpit-updates) || return 0
         [ -f "$src/install-all.sh" ] && sh -n "$src/install-all.sh" 2>/dev/null || return 0
         target="$ROOT/usr/local/sbin/cockpit-plugins-update"
         install -d -m 0755 "$ROOT/usr/local/sbin" &&
@@ -699,7 +711,7 @@ run_all() {
 }
 
 # ---------- logging: each run is kept beside Settings' own logs (Updates, Logs) ----------
-LOGDIR="$ROOT/var/log/cockpit-settings"
+LOGDIR="$ROOT/var/log/cockpit-updates"
 if [ -n "$remove" ]; then action="Plugins: remove $(printf '%s' "$selected" | sed 's/^ //; s/ /, /g')"
 elif [ -n "$only$skip" ]; then action="Plugins: install or update $(printf '%s' "$selected" | sed 's/^ //; s/ /, /g')"
 else action="Plugins: install or update all"; fi

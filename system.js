@@ -1,7 +1,7 @@
 "use strict";
 
 const SYS = (() => {
-    const RUNNER = "/usr/local/sbin/cockpit-settings-runner";
+    const RUNNER = "/usr/local/sbin/cockpit-updates-runner";
     function run(argv, admin = true) {
         return new Promise((resolve, reject) => {
             const p = cockpit.spawn(argv, { ...(admin ? { superuser: "require" } : {}), err: "message" });
@@ -17,7 +17,7 @@ const SYS = (() => {
     const status = async () => JSON.parse(await run([RUNNER, "status"]));
     const updates = async () => JSON.parse(await run([RUNNER, "updates"]));
     const releaseAvailability = async () => JSON.parse(await run([RUNNER, "release-availability"]));
-    async function githubLatest(repo = "rzv1dk/cockpit-settings") {
+    async function githubLatest(repo = "rzv1dk/cockpit-updates") {
         if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error("Invalid repository.");
         const out = await run(["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "20",
             "--proto", "=https", "--proto-redir", "=https",
@@ -51,9 +51,9 @@ const SYS = (() => {
     const start = (action, target = "") => {
         if (!["update", "upgrade", "preview", "preflight", "release"].includes(action)) throw new Error("Invalid operation.");
         if (action === "release" && !/^\d{2}\.\d{2}$/.test(target)) throw new Error("Invalid target release.");
-        const unit = `cockpit-settings-${action}-${Date.now()}`;
+        const unit = `cockpit-updates-${action}-${Date.now()}`;
         return run(["systemd-run", "--quiet", "--no-block", "--collect", `--unit=${unit}`,
-            `--description=Cockpit Settings ${action}`, RUNNER, action, ...(action === "release" ? [target] : [])]);
+            `--description=Cockpit Updates ${action}`, RUNNER, action, ...(action === "release" ? [target] : [])]);
     };
     /* The Cockpit plugins this page manages: Cockpit package name, GitHub repository and
        where each keeps its version. Updates for the others are made in their own Settings. */
@@ -64,8 +64,8 @@ const SYS = (() => {
           versionFile: "src/app.js", installer: "storage-console" },
         { id: "cloud-sync", name: "Cloud Sync", repo: "rzv1dk/cockpit-cloud-sync", open: "/cloud-sync/settings",
           versionFile: "VERSION", installer: "cloud-sync" },
-        { id: "cockpit-settings", name: "Updates", repo: "rzv1dk/cockpit-settings", open: "/cockpit-settings/settings",
-          versionFile: "VERSION", installer: "settings" },
+        { id: "cockpit-updates", name: "Updates", repo: "rzv1dk/cockpit-updates", open: "/cockpit-updates/settings",
+          versionFile: "VERSION", installer: "updates" },
         { id: "disk-usage", name: "Media Manager", repo: "rzv1dk/cockpit-media-manager", open: "/disk-usage/settings",
           versionFile: "payload/VERSION", installer: "media-manager" },
         { id: "cockpit-scheduled-tasks", name: "Scheduled Tasks", repo: "rzv1dk/cockpit-scheduled-tasks", open: "/cockpit-scheduled-tasks",

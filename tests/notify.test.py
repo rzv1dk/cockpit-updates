@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory() as folder:
                   {"UNIT": "cockpit-cloud-sync-job-photos.service", "JOB_RESULT": "failed", "MESSAGE": "Failed to start",
                    "__REALTIME_TIMESTAMP": str((now - 50) * 1000000)},
                   {"UNIT": "cockpit-task-nightly-report.service", "MESSAGE": "Finished.", "__REALTIME_TIMESTAMP": str((now - 40) * 1000000)}]
-    logs = root / "var/log/cockpit-settings"
+    logs = root / "var/log/cockpit-updates"
     logs.mkdir(parents=True, exist_ok=True)
     started = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 30))
     (logs / "20261215T000000Z-aaaaaaaa.json").write_text(json.dumps({"action": "Install available updates", "status": "failed", "started": started, "error": "dpkg was interrupted"}))

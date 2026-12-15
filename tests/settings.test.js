@@ -19,9 +19,9 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
 (async()=>{
     const SYS=vm.runInContext("SYS",ctx);
     await SYS.extract();
-    assert.deepStrictEqual(calls.at(-1).args,["/usr/local/sbin/cockpit-settings-runner","extract"]);
+    assert.deepStrictEqual(calls.at(-1).args,["/usr/local/sbin/cockpit-updates-runner","extract"]);
     await SYS.extract(true);
-    assert.deepStrictEqual(calls.at(-1).args,["/usr/local/sbin/cockpit-settings-runner","configuration"]);
+    assert.deepStrictEqual(calls.at(-1).args,["/usr/local/sbin/cockpit-updates-runner","configuration"]);
     assert.strictEqual(calls.at(-1).opts.superuser,undefined);
     assert.throws(()=>SYS.start("release","unsafe"),/Invalid target/);
     assert.throws(()=>SYS.schedule("enable","25:70"),/valid/);
@@ -91,9 +91,9 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert(words(page).some(x=>x.includes("2.0 KiB")));
     // Plugins page: versions, release comparison and the Media Manager update path.
     vm.runInContext(`state.admin=true; state.plugins={plugins:SYS.PLUGINS.map(p=>({...p,installed:p.id!=="cloud-sync",
-        version:{"storage-console":"0.2.22","cockpit-settings":"0.1.10","disk-usage":"1.1.0"}[p.id]||null,path:"/x"}))};
+        version:{"storage-console":"0.2.22","cockpit-updates":"0.1.10","disk-usage":"1.1.0"}[p.id]||null,path:"/x"}))};
         state.pluginsChecked=true; state.pluginLatest={"storage-console":{tag:"v0.2.22",source:"release"},"cloud-sync":{tag:"v1.2.0",source:"release"},
-        "cockpit-settings":{tag:"v0.1.11",source:"release"},"disk-usage":{tag:"v1.2.0",source:"release"}};`,ctx);
+        "cockpit-updates":{tag:"v0.1.11",source:"release"},"disk-usage":{tag:"v1.2.0",source:"release"}};`,ctx);
     page=vm.runInContext("pluginsPage()",ctx);
     const text=words(page).join(" ");
     for (const expected of ["Up to date (v0.2.22)","Not installed","Open Updates","Update available: v1.2.0","Get it on GitHub"])
@@ -101,7 +101,7 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert(!nodes(page).some(n=>n.tag==="button"&&["Install","Update","Remove","Install update"].some(w=>words(n).includes(w))), "without the installer helper there are no install buttons");
     // With the installer helper: the newest of release and main branch, Update and Update all.
     vm.runInContext(`state.plugins.installAll=true; state.pluginLatest={"storage-console":{tag:"v0.2.23",source:"main",release:"v0.2.22",main:"v0.2.23"},
-        "cloud-sync":{tag:"v1.2.0",source:"main",release:"v1.1.5",main:"v1.2.0"},"cockpit-settings":{tag:"v0.1.10",source:"release",release:"v0.1.10",main:"v0.1.10"},
+        "cloud-sync":{tag:"v1.2.0",source:"main",release:"v1.1.5",main:"v1.2.0"},"cockpit-updates":{tag:"v0.1.10",source:"release",release:"v0.1.10",main:"v0.1.10"},
         "disk-usage":{tag:"v2.3.0",source:"main",release:"v1.0.1",main:"v2.3.0"}};`,ctx);
     page=vm.runInContext("pluginsPage()",ctx);
     const newest=words(page).join(" ");
@@ -218,9 +218,9 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
         assert.deepStrictEqual(mainCalls.at(-1)[0],["/usr/local/sbin/cockpit-plugins-update","--user","tester","--remove","cloud-sync"]);
         assert.throws(()=>main.SYS.installAll("tester",null,()=>{},true),/Choose a plugin/);
         await main.SYS.setPageEnabled("tester","my-tool",false);
-        assert.deepStrictEqual(mainCalls.at(-1)[0],["/usr/local/sbin/cockpit-settings-runner","disable-page","tester","my-tool"]);
+        assert.deepStrictEqual(mainCalls.at(-1)[0],["/usr/local/sbin/cockpit-updates-runner","disable-page","tester","my-tool"]);
         await main.SYS.setPageEnabled("tester","my-tool",true);
-        assert.deepStrictEqual(mainCalls.at(-1)[0],["/usr/local/sbin/cockpit-settings-runner","enable-page","tester","my-tool"]);
+        assert.deepStrictEqual(mainCalls.at(-1)[0],["/usr/local/sbin/cockpit-updates-runner","enable-page","tester","my-tool"]);
         await assert.rejects(main.SYS.setPageEnabled("tester","../x",true),/Invalid page name/);
     }
     console.log("UI package/release display, update confirmation, release gates, system extract, plugin updates and safe Cockpit command tests passed.");

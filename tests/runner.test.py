@@ -10,9 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-m = importlib.machinery.SourceFileLoader("cockpit_settings_test", str(Path(__file__).resolve().parents[1] / "cockpit-settings-runner")).load_module()
+m = importlib.machinery.SourceFileLoader("cockpit_settings_test", str(Path(__file__).resolve().parents[1] / "cockpit-updates-runner")).load_module()
 
-with tempfile.TemporaryDirectory(prefix="cockpit-settings-test-") as folder:
+with tempfile.TemporaryDirectory(prefix="cockpit-updates-test-") as folder:
     root = Path(folder)
     m.STATE, m.LOGS, m.RUN, m.CRON = root / "state", root / "logs", root / "run", root / "cron"
     m.osinfo = lambda: {"id": "ubuntu", "version": "26.04", "name": "Ubuntu", "host": "test"}
@@ -187,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix="cockpit-settings-test-") as folder:
     m.osinfo = lambda: {"id": "ubuntu", "version": "26.10", "name": "Ubuntu", "host": "test"}
     m.machine_id = lambda: "0123456789abcdef" * 2
     m.tree_lines = lambda base, depth, skip_top=(): "d etc\nf os-release\n"
-    m.plugin_list = lambda home: "cockpit-settings\t0.1.2\n"
+    m.plugin_list = lambda home: "cockpit-updates\t0.1.2\n"
     m.apt_sources_text = lambda: "sources.list\thttps://example.test\n"
     assert "***:***@" in m.redact("deb https://user:pass@example.test stable main\n")
     assert m.redact("token=abc123\n") == "token=REDACTED\n"
@@ -202,7 +202,7 @@ with tempfile.TemporaryDirectory(prefix="cockpit-settings-test-") as folder:
         assert {"manifest.json", "checksums.sha256", "installed-packages.txt", "folder-structure.txt",
                 "apt-sources.txt", "configuration.json", "COMPARE.txt"} <= set(names)
         manifest = json.load(tf.extractfile("manifest.json"))
-        assert manifest["user"] == "tester" and manifest["generator"] == "cockpit-settings " + m.VERSION
+        assert manifest["user"] == "tester" and manifest["generator"] == "cockpit-updates " + m.VERSION
         assert b"https://example.test" in tf.extractfile("apt-sources.txt").read()
         assert b"d etc" in tf.extractfile("folder-structure.txt").read()
         inventory = json.load(tf.extractfile("configuration.json"))
@@ -232,10 +232,10 @@ with tempfile.TemporaryDirectory(prefix="cockpit-settings-test-") as folder:
     print("Mocked package, preflight, release gating, scheduling, overlap, log safety and system extract tests passed.")
 
 # Moving over from the old name, Cockpit System: state and logs, schedule, Disable overrides.
-with tempfile.TemporaryDirectory(prefix="cockpit-settings-migrate-") as folder:
+with tempfile.TemporaryDirectory(prefix="cockpit-updates-migrate-") as folder:
     t = Path(folder)
     old_lib, old_log, old_etc = t / "var/lib/cockpit-system", t / "var/log/cockpit-system", t / "etc/cockpit-system"
-    new_lib, new_log, new_etc = t / "var/lib/cockpit-settings", t / "var/log/cockpit-settings", t / "etc/cockpit-settings"
+    new_lib, new_log, new_etc = t / "var/lib/cockpit-updates", t / "var/log/cockpit-updates", t / "etc/cockpit-updates"
     (old_lib / "page-overrides").mkdir(parents=True)
     (old_lib / "page-overrides/x.override.json").write_text("{}")
     old_log.mkdir(parents=True)
@@ -245,8 +245,11 @@ with tempfile.TemporaryDirectory(prefix="cockpit-settings-migrate-") as folder:
     old_etc.mkdir(parents=True)
     (old_etc / "other-patcher.json").write_text("{}")
     m.LEGACY_DIRS = ((old_lib, new_lib), (old_log, new_log), (old_etc, new_etc))
+    m.SETTINGS_DIRS = ()  # the Settings names: tested separately below
+    m.SETTINGS_CRON = t / "cron/cockpit-settings"
+    m.SETTINGS_RUNNER = str(t / "no-such-runner")
     (t / "cron").mkdir()
-    m.LEGACY_CRON, m.CRON = t / "cron/cockpit-system", t / "cron/cockpit-settings"
+    m.LEGACY_CRON, m.CRON = t / "cron/cockpit-system", t / "cron/cockpit-updates"
     m.LEGACY_CRON.write_text("# Managed by Cockpit System. Package updates only.\nSHELL=/bin/sh\n"
                              "PATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n"
                              "30 3 * * * root /usr/local/sbin/cockpit-system-runner scheduled\n")
@@ -262,7 +265,7 @@ with tempfile.TemporaryDirectory(prefix="cockpit-settings-migrate-") as folder:
     assert not old_log.exists() and (new_log / "old.log").read_text() == "old" and (new_log / "new.log").read_text() == "new"
     assert not old_etc.exists() and (new_etc / "other-patcher.json").exists()
     assert not m.LEGACY_CRON.exists() and m.schedule_info() == {"enabled": True, "time": "03:30"}
-    assert "disabled-by-cockpit-settings" in (m.OVERRIDES / "tool.override.json").read_text()
+    assert "disabled-by-cockpit-updates" in (m.OVERRIDES / "tool.override.json").read_text()
     assert (m.OVERRIDES / "other.override.json").read_text() == '{"menu": {"index": {"order": 5}}}'
     assert m.migrate() == {"done": [], "problems": []}, "running it again changes nothing"
     # A schedule changed by hand is left alone.
@@ -274,3 +277,40 @@ print("Migration from Cockpit System tests passed.")
 # Scheduled tasks and webhooks moved to the Scheduled Tasks plugin; the old units hand over to its helper.
 assert m.SCHEDULED_TASKS_RUNNER == "/usr/local/sbin/cockpit-scheduled-tasks-runner"
 
+# Moving over from the Settings names (before Updates 0.12.0): folders, notifications, the daily schedule,
+# Disable overrides and the old helper.
+with tempfile.TemporaryDirectory(prefix="cockpit-updates-rename-") as folder:
+    t = Path(folder)
+    old = {k: t / f"{k}/cockpit-settings" for k in ("lib", "log", "etc")}
+    new = {k: t / f"{k}/cockpit-updates" for k in ("lib", "log", "etc")}
+    for path in old.values():
+        path.mkdir(parents=True)
+    (old["etc"] / "notify.json").write_text('{"enabled": true}')
+    (old["log"] / "20261201T000000Z-aaaaaaaa.json").write_text("{}")
+    (old["lib"] / "notify-state.json").write_text("{}")
+    m.SETTINGS_DIRS = tuple((old[k], new[k]) for k in ("lib", "log", "etc"))
+    m.LEGACY_DIRS = ()
+    (t / "cron").mkdir()
+    m.LEGACY_CRON = t / "cron/cockpit-system"
+    m.CRON, m.SETTINGS_CRON = t / "cron/cockpit-updates", t / "cron/cockpit-settings"
+    m.SETTINGS_CRON.write_text("# Managed by Cockpit Settings. Package updates only.\nSHELL=/bin/sh\n"
+                               "PATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n"
+                               "15 4 * * * root /usr/local/sbin/cockpit-settings-runner scheduled\n")
+    old_runner = t / "cockpit-settings-runner"
+    old_runner.write_text("#!/bin/sh\n")
+    m.SETTINGS_RUNNER = str(old_runner)
+    m.OVERRIDES = t / "cockpit"
+    m.OVERRIDES.mkdir()
+    (m.OVERRIDES / "tool.override.json").write_text('{"conditions": [{"path-exists": "/nonexistent/disabled-by-cockpit-settings"}]}')
+    m.osinfo = lambda: {"id": "ubuntu", "version": "24.04", "name": "Ubuntu", "host": "x"}
+    assert m.page_disabled("tool"), "the Settings marker still counts as disabled"
+    result = m.migrate()
+    assert not result["problems"], result
+    assert not any(p.exists() for p in old.values()) and (new["etc"] / "notify.json").read_text() == '{"enabled": true}'
+    assert (new["log"] / "20261201T000000Z-aaaaaaaa.json").exists() and (new["lib"] / "notify-state.json").exists()
+    assert not m.SETTINGS_CRON.exists() and m.schedule_info() == {"enabled": True, "time": "04:15"}
+    assert "/usr/local/sbin/cockpit-updates-runner scheduled" in m.CRON.read_text()
+    assert "disabled-by-cockpit-updates" in (m.OVERRIDES / "tool.override.json").read_text()
+    assert not old_runner.exists()
+    assert m.migrate()["done"] == [], "a second run changes nothing"
+print("Migration from Settings (folders, notifications, schedule, overrides, old helper) tests passed.")

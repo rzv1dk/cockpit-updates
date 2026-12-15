@@ -23,13 +23,13 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-STATE = Path("/var/lib/cockpit-settings")
-LOGS = Path("/var/log/cockpit-settings")
+STATE = Path("/var/lib/cockpit-updates")
+LOGS = Path("/var/log/cockpit-updates")
 NETWORK_LOGS = Path("/var/log/cockpit-network")  # Network's change records, shown in Logs too
-RUN = Path("/run/cockpit-settings")
-CRON = Path("/etc/cron.d/cockpit-settings")
-OTHER_PATCHER = Path("/etc/cockpit-settings/other-patcher.json")
-RUNNER = "/usr/local/sbin/cockpit-settings-runner"
+RUN = Path("/run/cockpit-updates")
+CRON = Path("/etc/cron.d/cockpit-updates")
+OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
+RUNNER = "/usr/local/sbin/cockpit-updates-runner"
 VERSION = "0.11.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
@@ -56,7 +56,7 @@ add chain inet {WEB_TABLE} output {{ type nat hook output priority -110; policy 
 add rule inet {WEB_TABLE} prerouting fib daddr type local tcp dport {{ 80, 443 }} redirect to :9090
 add rule inet {WEB_TABLE} output fib daddr type local tcp dport {{ 80, 443 }} redirect to :9090
 """
-HEADER = "# Managed by Cockpit Settings. Package updates only.\n"
+HEADER = "# Managed by Cockpit Updates. Package updates only.\n"
 RUN_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 TARGET = re.compile(r"^\d{2}\.\d{2}$")
@@ -114,7 +114,7 @@ def schedule_info():
     text = CRON.read_text()
     m = CRON_RE.fullmatch(text)
     if not m or int(m[1]) > 59 or int(m[2]) > 23:
-        return {"enabled": False, "error": "Schedule file is not an unmodified Cockpit Settings schedule."}
+        return {"enabled": False, "error": "Schedule file is not an unmodified Cockpit Updates schedule."}
     return {"enabled": True, "time": f"{int(m[2]):02d}:{int(m[1]):02d}"}
 
 def schedule(action, value=""):
@@ -135,7 +135,7 @@ def schedule(action, value=""):
     hh, mm = TIME.fullmatch(value).groups()
     content = HEADER + "SHELL=/bin/sh\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n" + \
         f"{int(mm)} {int(hh)} * * * root {RUNNER} scheduled\n"
-    fd, name = tempfile.mkstemp(prefix=".cockpit-settings-", dir=CRON.parent)
+    fd, name = tempfile.mkstemp(prefix=".cockpit-updates-", dir=CRON.parent)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(content)
@@ -377,7 +377,7 @@ def https_bytes(url, limit, timeout=20):
     if urllib.parse.urlparse(url).scheme != "https":
         raise RuntimeError("Only HTTPS URLs are allowed.")
     opener = urllib.request.build_opener(HTTPSRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "cockpit-settings"})
+    req = urllib.request.Request(url, headers={"User-Agent": "cockpit-updates"})
     with opener.open(req, timeout=timeout) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
@@ -815,7 +815,7 @@ def generate_extract(detailed=False):
         digest = lambda text: hashlib.sha256(text.encode("utf-8")).hexdigest()
         manifest = {
             **identity,
-            "generator": "cockpit-settings " + VERSION,
+            "generator": "cockpit-updates " + VERSION,
             "user": username,
             "host": host,
             "kernel": os.uname().release,
@@ -887,8 +887,8 @@ COCKPIT_SYSTEM_DIRS = (Path("/usr/local/share/cockpit"), Path("/usr/share/cockpi
 # Debian packages that are Cockpit itself: their pages can't be removed here.
 COCKPIT_CORE = {"cockpit", "cockpit-bridge", "cockpit-ws", "cockpit-system"}
 # This collection's plugins: removed with install-all.sh, which also handles their services.
-COLLECTION = {"storage-console": "storage-console", "cloud-sync": "cloud-sync", "cockpit-settings": "settings",
-              "cockpit-system": "settings",
+COLLECTION = {"storage-console": "storage-console", "cloud-sync": "cloud-sync", "cockpit-updates": "updates", "cockpit-settings": "updates",
+              "cockpit-system": "updates",
               "disk-usage": "media-manager", "cockpit-plugins": "media-manager",
               "cockpit-network": "network", "tailscale": "network", "cockpit-scheduled-tasks": "scheduled-tasks",
               "cockpit-webhooks": "webhooks"}
@@ -896,11 +896,12 @@ PAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 OVERRIDES = Path("/etc/cockpit")
 OVERRIDE_BACKUPS = STATE / "page-overrides"
 # A condition that is never met: Cockpit (286 and newer) then doesn't load the page at all.
-DISABLED = {"path-exists": "/nonexistent/disabled-by-cockpit-settings"}
+DISABLED = {"path-exists": "/nonexistent/disabled-by-cockpit-updates"}
+SETTINGS_DISABLED = {"path-exists": "/nonexistent/disabled-by-cockpit-settings"}  # written by Updates before 0.12.0
 # Written by versions before the rename from Cockpit System; still recognised.
 LEGACY_DISABLED = {"path-exists": "/nonexistent/disabled-by-cockpit-system"}
 # Pages that can't be disabled: Cockpit's start page, and Settings, where pages are enabled again.
-KEEP_ENABLED = {"systemd", "shell", "static", "base1", "cockpit-settings"}
+KEEP_ENABLED = {"systemd", "shell", "static", "base1", "cockpit-updates"}
 
 
 def cockpit_account(user):
@@ -998,7 +999,7 @@ def page_disabled(name):
     except (OSError, ValueError, UnicodeDecodeError):
         return False
     conditions = override.get("conditions") or [] if isinstance(override, dict) else []
-    return DISABLED in conditions or LEGACY_DISABLED in conditions
+    return DISABLED in conditions or LEGACY_DISABLED in conditions or SETTINGS_DISABLED in conditions
 
 
 def set_page_enabled(user, name, enabled):
@@ -1043,7 +1044,7 @@ def set_page_enabled(user, name, enabled):
     for section in ("menu", "tools", "dashboard"):
         if isinstance(manifest.get(section), dict):
             override[section] = {key: None for key in manifest[section]}
-    override["conditions"] = [*(c for c in (current.get("conditions") or []) if c not in (DISABLED, LEGACY_DISABLED)), DISABLED]
+    override["conditions"] = [*(c for c in (current.get("conditions") or []) if c not in (DISABLED, LEGACY_DISABLED, SETTINGS_DISABLED)), DISABLED]
     OVERRIDES.mkdir(parents=True, exist_ok=True)
     write_json(path, override)
     os.chmod(path, 0o644)
@@ -1163,9 +1164,50 @@ def merge_folder(old, new):
     return True
 
 
-def migrate():
-    """Carry state, schedule, web redirect and Disable overrides over from Cockpit System."""
+# Updates was called Settings (package cockpit-settings) before 0.12.0.
+SETTINGS_DIRS = ((Path("/var/lib/cockpit-settings"), STATE), (Path("/var/log/cockpit-settings"), LOGS),
+                 (Path("/etc/cockpit-settings"), OTHER_PATCHER.parent))
+SETTINGS_CRON = Path("/etc/cron.d/cockpit-settings")
+SETTINGS_RUNNER = "/usr/local/sbin/cockpit-settings-runner"
+SETTINGS_CRON_RE = re.compile(re.escape("# Managed by Cockpit Settings. Package updates only.\n")
+                              + r"SHELL=/bin/sh\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=\"\"\n"
+                              + r"(\d{1,2}) (\d{1,2}) \* \* \* root " + re.escape(SETTINGS_RUNNER) + r" scheduled\n")
+
+
+def migrate_from_settings():
+    """Carry state, logs, notifications, the daily schedule and Disable overrides over from the Settings names."""
     done, problems = [], []
+    for old, new in SETTINGS_DIRS:
+        if merge_folder(old, new):
+            done.append(f"{old} moved to {new}")
+    if SETTINGS_CRON.exists() and not SETTINGS_CRON.is_symlink():
+        m = SETTINGS_CRON_RE.fullmatch(SETTINGS_CRON.read_text())
+        if m and int(m[1]) <= 59 and int(m[2]) <= 23:
+            if not CRON.exists():
+                schedule("enable", f"{int(m[2]):02d}:{int(m[1]):02d}")
+            SETTINGS_CRON.unlink()
+            done.append("daily update schedule moved")
+        else:
+            problems.append(f"{SETTINGS_CRON} was changed by hand, so it was left alone")
+    old_marker, new_marker = SETTINGS_DISABLED["path-exists"], DISABLED["path-exists"]
+    if OVERRIDES.is_dir():
+        for path in sorted(OVERRIDES.glob("*.override.json")):
+            if path.is_symlink():
+                continue
+            text = path.read_text(encoding="utf-8")
+            if old_marker in text:
+                path.write_text(text.replace(old_marker, new_marker), encoding="utf-8")
+                done.append(f"{path.name} kept disabled")
+    old_runner = Path(SETTINGS_RUNNER)
+    if old_runner.is_file() and not old_runner.is_symlink():
+        old_runner.unlink()
+        done.append(f"deleted {old_runner}")
+    return done, problems
+
+
+def migrate():
+    """Carry state, schedule, web redirect and Disable overrides over from the earlier names (Settings, Cockpit System)."""
+    done, problems = migrate_from_settings()
     for old, new in LEGACY_DIRS:
         if merge_folder(old, new):
             done.append(f"{old} moved to {new}")
@@ -1256,7 +1298,7 @@ def hook_calls():
 
 LOG_SOURCES = ("changes", "system", "firewall", "signins", "packages", "tasks")
 LOG_LEVELS = {"error": 3, "warning": 4, "info": 6}
-TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-settings-*", "cockpit-scheduled-tasks-*", "cockpit-webhooks*",
+TASK_UNIT_GLOBS = ("cockpit-task-*", "cockpit-hook-*", "cockpit-media-*", "cockpit-updates-*", "cockpit-settings-*", "cockpit-scheduled-tasks-*", "cockpit-webhooks*",
                    "cockpit-cloud-sync*", "cloud-sync*", "cockpit-notify*")
 
 

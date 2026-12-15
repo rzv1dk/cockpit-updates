@@ -38,7 +38,7 @@ const PAGES = [
 const PLUGINS = {plugins: {
     "storage-console": {path: "/usr/share/cockpit/storage-console", version: "0.3.1"},
     "cloud-sync": {path: "/home/tester/.local/share/cockpit/cloud-sync", version: "1.3.1"},
-    "cockpit-settings": {path: "/home/tester/.local/share/cockpit/cockpit-settings", version: "%s"},
+    "cockpit-updates": {path: "/home/tester/.local/share/cockpit/cockpit-updates", version: "%s"},
     "disk-usage": {path: "/usr/local/share/cockpit/disk-usage", version: "2.5.3"}}, installAll: true};
 const NOW = Math.floor(Date.now() / 1000);
 const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
@@ -100,7 +100,7 @@ const NOTIFY = {enabled: false, url: "", hasToken: false, version: "1.0.0", last
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
     if (argv[0] === "/usr/local/sbin/cockpit-scheduled-tasks-runner" && argv[1] === "tasks") return JSON.stringify(TASKS);
-    const runner = argv.indexOf("/usr/local/sbin/cockpit-settings-runner");
+    const runner = argv.indexOf("/usr/local/sbin/cockpit-updates-runner");
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
         if (command === "status") return JSON.stringify(STATUS);
@@ -183,7 +183,7 @@ with tempfile.TemporaryDirectory() as folder:
     web = Path(folder)
     (web / "base1").mkdir()
     (web / "base1/cockpit.js").write_text((repo / "tests/ui/cockpit-stub.js").read_text())
-    (web / "cockpit-settings").symlink_to(repo)
+    (web / "cockpit-updates").symlink_to(repo)
     (web / "favicon.ico").write_bytes(b"")
 
     class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -192,7 +192,7 @@ with tempfile.TemporaryDirectory() as folder:
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(web)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_port}/cockpit-settings/index.html"
+    base = f"http://127.0.0.1:{server.server_port}/cockpit-updates/index.html"
     errors = []
     with sync_playwright() as p:
         browser = (p.webkit.launch() if os.environ.get("UI_BROWSER") == "webkit" else p.chromium.launch(channel="chrome", args=["--no-sandbox"]))
