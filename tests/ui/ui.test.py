@@ -25,9 +25,9 @@ const STATUS = {version: "%s", os: {id: "ubuntu", version: "24.04", name: "Ubunt
     preflight: null, history: [
         {id: "20261213T020000Z-aaaaaaaa", action: "scheduled", status: "ok", started: 1765591200, finished: 1765591260, user: "tester"},
         {id: "20261212T101059Z-bbbbbbbb", action: "Plugins: install or update all", status: "error", started: 1765534259, finished: 1765534300, user: "tester"}],
-    timers: [{name: "Settings daily updates", state: "active", next: "Mon 2026-12-14 02:30"}], rebootRequired: false};
-const UPDATES = {upgraded: 2, new: 0, held: 1, complete: true, packages: [
-    {name: "openssl", installed: "3.0.13-0ubuntu3.4", candidate: "3.0.13-0ubuntu3.5", action: "upgrade"},
+    timers: [{name: "Settings daily updates", state: "active", next: "Mon 2026-12-14 02:30"}], rebootRequired: true, restartWindow: {enabled: false, time: ""}};
+const UPDATES = {upgraded: 2, new: 0, held: 1, security: 1, complete: true, packages: [
+    {name: "openssl", installed: "3.0.13-0ubuntu3.4", candidate: "3.0.13-0ubuntu3.5", action: "upgrade", security: true},
     {name: "linux-image-generic", installed: "6.8.0-49", candidate: "6.8.0-50", action: "upgrade"},
     {name: "cockpit", installed: "314-1", candidate: "", action: "held back"}]};
 const PAGES = [
@@ -104,6 +104,7 @@ window.stubSpawn = (argv, input) => {
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
         if (command === "status") return JSON.stringify(STATUS);
+        if (command === "restart-window") { window.restartArgs = argv.slice(runner + 2); STATUS.restartWindow = {enabled: argv[runner + 2] === "enable", time: argv[runner + 3] || ""}; return JSON.stringify(STATUS.restartWindow); }
         if (command === "updates") return JSON.stringify(UPDATES);
         if (command === "release-availability") return JSON.stringify({state: "none", message: "Ubuntu reports no new supported release."});
         if (command === "web-redirect") return JSON.stringify({enabled: false, active: false, configured: false});
@@ -278,6 +279,18 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.feedArgs && window.feedArgs[0] === '168'", timeout=10000)
         page.click(".feed-row:has-text('Allow-EmbyServer-8096')")
         page.wait_for_selector(".feed-detail button:text-is('View the full log')", timeout=10000)
+        # Security updates come first and are marked; a restart window can be set.
+        page.goto(f"{base}?n=40#/updates")
+        page.wait_for_selector(".banner >> text=1 security update", timeout=10000)
+        assert page.locator("tbody tr").first.locator("text=Security").count() == 1 and "openssl" in page.locator("tbody tr").first.inner_text()
+        page.goto(f"{base}?n=41#/overview")
+        page.wait_for_selector(".ck-tile:has-text('Package updates') >> text=1 security", timeout=10000)
+        assert page.locator(".banner >> text=A package has requested a restart").count() == 1
+        page.goto(f"{base}?n=42#/schedule")
+        page.wait_for_selector(".panel:has-text('Restart when needed')", timeout=10000)
+        page.fill("input[aria-label='Restart time']", "04:30")
+        page.click(".panel:has-text('Restart when needed') button:text-is('Turn on')")
+        page.wait_for_function("window.restartArgs && window.restartArgs[0] === 'enable' && window.restartArgs[1] === '04:30'", timeout=10000)
         # Limited access: a lock screen, except for Plugins (which only reads GitHub).
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.add_init_script("window.limitedAccess = true;")

@@ -314,12 +314,12 @@ def status():
             "legacyPatchTimer": legacy["state"], "otherPatcherName": other["name"] if other else None,
             "aptDailyTimer": apt["state"],
             "updateSchedules": [
-                {"name": "Settings daily updates", "state": "active" if next_run else "inactive", "next": next_run,
+                {"name": "Updates daily schedule", "state": "active" if next_run else "inactive", "next": next_run,
                  "last": last.get("started"), "result": last.get("status"), "reboot": "No automatic reboot"},
                 *([{"name": other["name"], **legacy, "reboot": "May reboot; controlled by that job"}] if other else []),
                 {"name": "APT unattended upgrades", **apt, "reboot": apt_reboot if reboot == "loaded" else "Unknown"},
             ],
-            "rebootRequired": Path("/run/reboot-required").exists(),
+            "rebootRequired": REBOOT_FLAG.exists(), "restartWindow": restart_info(),
             "releaseTool": bool(shutil.which("do-release-upgrade")), "running": current,
             "preflight": preflight, "history": entries}
 
@@ -359,13 +359,108 @@ def updates_info():
     upgraded, new, removed, held = map(int, m.groups())
     packages = []
     for line in output.splitlines():
-        match = re.match(r"^Inst\s+(\S+)(?:\s+\[([^\]]+)\])?\s+\((\S+)", line)
+        match = re.match(r"^Inst\s+(\S+)(?:\s+\[([^\]]+)\])?\s+\((\S+)([^)]*)\)", line)
         if match:
+            # The candidate's origins, as in "(1.2-3 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])":
+            # a security update comes from a -security pocket (Ubuntu) or Debian-Security.
+            security = bool(re.search(r"[-/]security\b|Debian-Security", match[4] or ""))
             packages.append({"name": match[1], "installed": match[2] or "", "candidate": match[3],
-                             "action": "upgrade" if match[2] else "new dependency"})
+                             "action": "upgrade" if match[2] else "new dependency", "security": security})
     return {"checkedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "upgraded": upgraded, "new": new, "removed": removed, "held": held,
+            "security": sum(1 for p in packages if p["security"]),
             "packages": packages, "complete": len(packages) >= upgraded + new}
+
+
+# ---------- restart window: restart at a chosen time, only when updates need it ----------
+RESTART_UNIT = "cockpit-updates-restart"
+UNIT_DIR = Path("/etc/systemd/system")
+RESTART_MARK = "# Managed by Cockpit Updates: restart when needed."
+REBOOT_FLAG = Path("/run/reboot-required")
+
+
+def restart_info():
+    timer = UNIT_DIR / f"{RESTART_UNIT}.timer"
+    try:
+        text = timer.read_text()
+    except OSError:
+        return {"enabled": False, "time": ""}
+    m = re.search(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):00$", text, re.M)
+    return {"enabled": bool(m) and RESTART_MARK in text, "time": f"{m[1]}:{m[2]}" if m else ""}
+
+
+def restart_window(action, value=""):
+    service, timer = UNIT_DIR / f"{RESTART_UNIT}.service", UNIT_DIR / f"{RESTART_UNIT}.timer"
+    if action == "disable":
+        subprocess.run(["systemctl", "disable", "--now", f"{RESTART_UNIT}.timer"], env=ENV, capture_output=True, timeout=60)
+        for path in (service, timer):
+            path.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "daemon-reload"], env=ENV, capture_output=True, timeout=60)
+        write_record("restart-window", "ok", "Restart window turned off.")
+        return restart_info()
+    if action != "enable" or not TIME.fullmatch(value):
+        raise RuntimeError("Restart time must be HH:MM.")
+    service.write_text(f"""{RESTART_MARK}
+[Unit]
+Description=Cockpit Updates: restart if updates need it
+
+[Service]
+Type=oneshot
+ExecStart={RUNNER} restart-if-needed
+""")
+    timer.write_text(f"""{RESTART_MARK}
+[Unit]
+Description=Cockpit Updates: restart window
+
+[Timer]
+OnCalendar=*-*-* {value}:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+""")
+    subprocess.run(["systemctl", "daemon-reload"], env=ENV, capture_output=True, timeout=60)
+    subprocess.run(["systemctl", "enable", "--now", f"{RESTART_UNIT}.timer"], env=ENV, capture_output=True, timeout=60)
+    subprocess.run(["systemctl", "restart", f"{RESTART_UNIT}.timer"], env=ENV, capture_output=True, timeout=60)
+    write_record("restart-window", "ok", f"The server restarts at {value} (server time) when updates need a restart.")
+    return restart_info()
+
+
+def write_record(action, status, text):
+    """A record in Logs, like the ones package operations write."""
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    user = os.environ.get("SUDO_USER") or ""
+    if os.environ.get("PKEXEC_UID", "").isdigit():
+        try:
+            import pwd
+            user = pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+        except (KeyError, ImportError):
+            pass
+    (LOGS / f"{ident}.log").write_text(text + "\n")
+    (LOGS / f"{ident}.json").write_text(json.dumps({"id": ident, "action": action, "status": status, "started": now.isoformat(),
+                                                    "finished": now.isoformat(), "user": user or "the restart window"}))
+
+
+def restart_if_needed():
+    """Run by the restart window: restart only when updates need it and nothing else is running."""
+    if not REBOOT_FLAG.exists():
+        return {"restarted": False, "reason": "no restart needed"}
+    try:
+        lock = take_lock()
+    except RuntimeError:
+        write_record("restart", "failed", "A restart was due, but a package operation was running; it waits for the next window.")
+        return {"restarted": False, "reason": "busy"}
+    packages = ""
+    try:
+        packages = Path("/run/reboot-required.pkgs").read_text()[:2000]
+    except OSError:
+        pass
+    write_record("restart", "ok", "Restarting to finish installing updates." + (f"\nPackages:\n{packages}" if packages else ""))
+    os.close(lock)
+    subprocess.run(["systemctl", "reboot"], env=ENV, capture_output=True, timeout=60)
+    return {"restarted": True}
 
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, url):
@@ -1496,6 +1591,10 @@ def main(args):
     elif len(args) in (2, 3) and args[0] == "schedule":
         schedule(args[1], args[2] if len(args) == 3 else "")
         print(json.dumps(schedule_info()))
+    elif len(args) in (2, 3) and args[0] == "restart-window" and args[1] in ("enable", "disable"):
+        print(json.dumps(restart_window(args[1], args[2] if len(args) == 3 else "")))
+    elif args == ["restart-if-needed"]:
+        print(json.dumps(restart_if_needed()))
     elif len(args) == 1 and args[0] in ("update", "upgrade", "preview", "scheduled", "preflight"):
         job(args[0])
     elif len(args) == 2 and args[0] == "release":

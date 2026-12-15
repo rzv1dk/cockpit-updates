@@ -228,6 +228,26 @@ function scheduleEnable() {
         state.data?.cron !== "active" ? banner("warn", "Cron is not running, so this schedule will not run until cron is started separately.") : null,
     ], "Save schedule", async () => { await SYS.schedule("enable", time.value); toast("Daily schedule saved."); await refresh() });
 }
+/* Restart when needed: a daily window in which the server restarts, only if updates need it. */
+function restartPanel(d) {
+    const w = d.restartWindow || { enabled: false, time: "" };
+    const time = h("input", { type: "time", value: w.time || "04:00", "aria-label": "Restart time" });
+    const save = async on => {
+        state.busy = true; render();
+        try {
+            await SYS.restartWindow(on ? "enable" : "disable", time.value);
+            toast(on ? `The server restarts at ${time.value} when updates need it.` : "Restart window turned off.");
+            await refresh();
+        } catch (e) { toast(e.message, true) }
+        finally { state.busy = false; render() }
+    };
+    return panel("Restart when needed",
+        h("p", {}, w.enabled ? badge(`Daily at ${w.time}`, "ok") : badge("Off"), d.rebootRequired ? [" ", badge("A restart is needed now", "warn")] : null),
+        h("p", { class: "help" }, "Some updates (the kernel, the C library) only take effect after a restart. In this window, the server restarts only if updates need it and no package operation is running; otherwise nothing happens. Each restart is recorded in Logs."),
+        h("div", { class: "row mt" }, h("label", {}, "Time (server local time) ", time),
+            button(w.enabled ? "Change" : "Turn on", () => void save(true), { kind: "primary", disabled: state.busy || d.version !== VERSION }),
+            w.enabled ? button("Turn off", () => void save(false), { disabled: state.busy }) : null));
+}
 function scheduleDisable() {
     modal("Disable the update schedule", h("p", {}, "Disable only this plugin's update schedule? Shared cron and other update timers are unchanged."),
         "Disable schedule", async () => { await SYS.schedule("disable"); toast("Daily schedule disabled."); await refresh() });
@@ -239,7 +259,8 @@ function warnings(d) {
     return [
         d && d.version !== VERSION ? banner("bad", `The privileged helper (${d.version || "unknown"}) and web interface (${VERSION}) do not match. Updating operations are disabled until the versions match: update Settings in Plugins.`) : null,
         d?.legacyPatchTimer === "active" ? banner("warn", `${d.otherPatcherName || "Another patch job"} is active. It is separate from this plugin and may reboot this server. Enabling another schedule can duplicate updates.`) : null,
-        d?.rebootRequired ? banner("warn", "A package has requested a reboot. This plugin does not reboot automatically for routine package updates.") : null,
+        d?.rebootRequired ? banner("warn", "A package has requested a restart. ", d.restartWindow?.enabled
+            ? `The server restarts in the restart window, at ${d.restartWindow.time}.` : "Restart the server, or turn on Restart when needed in Automatic Updates.") : null,
         d?.running ? banner("info", `Operation running: ${d.running.action}. Open Logs to review its output.`) : null,
         d?.history?.some(r => r.status === "interrupted") ? banner("bad", "A previous operation was interrupted. Inspect its log and package state before retrying.") : null,
     ];
@@ -252,14 +273,15 @@ function packageSummary(detail = false) {
         : p.upgraded || p.new ? `${p.upgraded} package update${p.upgraded === 1 ? "" : "s"} ready; ${p.new} new dependenc${p.new === 1 ? "y" : "ies"}.`
         : p.held ? "No package upgrades are currently installable." : "No package upgrades are currently due.";
     return panel("Available package updates", h("p", {}, summary),
+        p?.security ? banner("bad", h("b", {}, `${p.security} security update${p.security === 1 ? "" : "s"}. `), "These fix known vulnerabilities; install them soon.") : null,
         p && p.held ? banner("warn", `${p.held} package${p.held === 1 ? "" : "s"} not upgraded; these may be held back or phased. Review the full APT preview.`) : null,
         p && !p.complete ? banner("warn", "The package list may be incomplete. Use the full preview log before upgrading.") : null,
         p?.checkedAt ? h("p", { class: "sub" }, `Checked ${new Date(p.checkedAt).toLocaleString()}.`) : null,
         h("p", { class: "help" }, "Based on a read-only APT simulation and the currently cached package indexes. Refresh package lists to check newer repository metadata."),
         detail && p?.packages?.length ? h("table", { class: "grid" },
             h("thead", {}, h("tr", {}, h("th", {}, "Package"), h("th", {}, "Installed"), h("th", {}, "Candidate"), h("th", {}, "Action"))),
-            h("tbody", {}, p.packages.slice(0, 500).map(pkg => h("tr", {},
-                h("td", { class: "mono" }, pkg.name), h("td", {}, pkg.installed || "—"),
+            h("tbody", {}, [...p.packages].sort((a, b) => Number(!!b.security) - Number(!!a.security)).slice(0, 500).map(pkg => h("tr", {},
+                h("td", { class: "mono" }, pkg.name, pkg.security ? [" ", badge("Security", "bad")] : null), h("td", {}, pkg.installed || "—"),
                 h("td", {}, pkg.candidate), h("td", {}, pkg.action))))) : null,
          detail && p?.packages?.length > 500 ? h("p", { class: "help" }, "Showing the first 500 packages; use the full APT preview for the remainder.") : null,
          button(state.packagesBusy ? "Checking…" : "Check cached package list", checkPackages,
@@ -326,7 +348,7 @@ function updateScheduleSummary(d) {
                 h("td", {}, time(row.last)), h("td", {}, time(row.result)), h("td", {}, row.reboot))))));
 }
 const ACTION_NAMES = { update: "Refresh package lists", upgrade: "Install updates", preview: "Preview updates", scheduled: "Scheduled updates",
-    preflight: "Release preflight", release: "Release upgrade" };
+    preflight: "Release preflight", release: "Release upgrade", restart: "Restart to finish updates", "restart-window": "Restart window changed" };
 function overview(d) {
     const p = state.packages, r = state.releaseAvailable, n = state.notify;
     if (!n && !state.notifyBusy && !state.notifyError) { state.notifyBusy = true; void loadNotify().finally(() => { state.notifyBusy = false }) }
@@ -334,10 +356,9 @@ function overview(d) {
     const recent = (d.history || []).slice(0, 6);
     const pkgValue = state.packagesBusy ? "…" : !p ? "?" : String(p.upgraded || 0);
     return [title("Overview", "Patching and release upgrades for Debian and Ubuntu, and the plugins in this collection."), warnings(d),
-        d.rebootRequired ? banner("warn", "A restart is needed to finish installing updates.") : null,
         Kit.tiles([
-            { icon: icon("updates"), color: p?.upgraded ? "amber" : "green", label: "Package updates", value: pkgValue,
-              sub: !p ? "not checked yet" : p.upgraded ? `ready${p.held ? ` · ${p.held} held back` : ""}` : "up to date", onclick: go("updates") },
+            { icon: icon("updates"), color: p?.security ? "red" : p?.upgraded ? "amber" : "green", label: "Package updates", value: pkgValue,
+              sub: !p ? "not checked yet" : p.security ? `${p.security} security` : p.upgraded ? `ready${p.held ? ` · ${p.held} held back` : ""}` : "up to date", onclick: go("updates") },
             { icon: icon("release"), color: r?.state === "available" ? "blue" : "slate", label: "Release upgrade",
               value: state.releaseBusy ? "…" : !r ? "?" : r.state === "available" ? r.version : "None",
               sub: !r ? "not checked yet" : r.state === "available" ? (r.codename || "available") : "on the latest release", onclick: go("release") },
@@ -415,7 +436,8 @@ function schedulePage(d) {
             h("div", { class: "row mt" },
                 button(d.schedule.enabled ? "Change schedule" : "Enable schedule", scheduleEnable, { disabled: d.version !== VERSION || !["debian", "ubuntu"].includes(d.os.id) || state.busy || !!d.schedule.error }),
                 d.schedule.enabled ? button("Disable schedule", scheduleDisable, { disabled: d.version !== VERSION || state.busy }) : null),
-            h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-updates entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot."))];
+            h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-updates entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot.")),
+        restartPanel(d)];
 }
 /* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
 const FEED_SOURCES = { all: "All sources", changes: "Changes in Updates and the other plugins", system: "System", firewall: "Firewall", signins: "Sign-ins and sudo",

@@ -43,11 +43,14 @@ with tempfile.TemporaryDirectory(prefix="cockpit-updates-test-") as folder:
     def updates_capture(args, timeout=180, limit=65536):
         return 0, ("Inst example [1.0] (2.0 Ubuntu:stable [amd64])\n"
                    "Inst new-dependency (3.0 Ubuntu:stable [amd64])\n"
-                   "1 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.\n")
+                   "Inst openssl [3.0.13-0ubuntu3.4] (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-updates, Ubuntu:24.04/noble-security [amd64])\n"
+                   "Inst libc6 [2.36-9] (2.36-9+deb12u9 Debian-Security:12/stable-security [amd64])\n"
+                   "3 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.\n")
     m.capture = updates_capture
     summary = m.updates_info()
-    assert summary["upgraded"] == 1 and summary["new"] == 1 and summary["held"] == 2
-    assert [p["name"] for p in summary["packages"]] == ["example", "new-dependency"]
+    assert summary["upgraded"] == 3 and summary["new"] == 1 and summary["held"] == 2
+    assert [p["name"] for p in summary["packages"]] == ["example", "new-dependency", "openssl", "libc6"]
+    assert [p["security"] for p in summary["packages"]] == [False, False, True, True] and summary["security"] == 2
     assert summary["packages"][0]["installed"] == "1.0" and summary["packages"][1]["action"] == "new dependency"
     m.capture = lambda *args, **kwargs: (1, "Could not read package lists")
     try:
@@ -314,3 +317,34 @@ with tempfile.TemporaryDirectory(prefix="cockpit-updates-rename-") as folder:
     assert not old_runner.exists()
     assert m.migrate()["done"] == [], "a second run changes nothing"
 print("Migration from Settings (folders, notifications, schedule, overrides, old helper) tests passed.")
+
+# The restart window: a timer at the chosen time; restarting only when updates need it and nothing is running.
+with tempfile.TemporaryDirectory(prefix="cockpit-updates-restart-") as folder:
+    t = Path(folder)
+    m.UNIT_DIR, m.REBOOT_FLAG, m.LOGS = t / "units", t / "reboot-required", t / "logs"
+    m.UNIT_DIR.mkdir()
+    calls = []
+    real_run = m.subprocess.run
+    m.subprocess.run = lambda args, **kw: calls.append(list(args)) or m.subprocess.CompletedProcess(args, 0, "", "")
+    try:
+        try:
+            m.restart_window("enable", "25:00")
+            raise AssertionError("accepted a bad time")
+        except RuntimeError:
+            pass
+        assert m.restart_window("enable", "04:30") == {"enabled": True, "time": "04:30"}
+        assert "OnCalendar=*-*-* 04:30:00" in (m.UNIT_DIR / "cockpit-updates-restart.timer").read_text()
+        assert "restart-if-needed" in (m.UNIT_DIR / "cockpit-updates-restart.service").read_text()
+        assert m.restart_if_needed() == {"restarted": False, "reason": "no restart needed"}
+        assert ["systemctl", "reboot"] not in calls
+        m.REBOOT_FLAG.write_text("*** System restart required ***\n")
+        m.take_lock = lambda: (_ for _ in ()).throw(RuntimeError("busy"))
+        assert m.restart_if_needed()["reason"] == "busy" and ["systemctl", "reboot"] not in calls, "never while a package operation runs"
+        m.take_lock = lambda: os.open(os.devnull, os.O_RDONLY)
+        assert m.restart_if_needed() == {"restarted": True} and ["systemctl", "reboot"] in calls
+        actions = sorted(json.loads(p.read_text())["action"] for p in m.LOGS.glob("*.json"))
+        assert actions.count("restart") == 2 and "restart-window" in actions, actions
+        assert m.restart_window("disable") == {"enabled": False, "time": ""} and not (m.UNIT_DIR / "cockpit-updates-restart.timer").exists()
+    finally:
+        m.subprocess.run = real_run
+print("Security updates and restart window tests passed.")
