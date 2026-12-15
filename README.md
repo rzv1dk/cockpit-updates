@@ -109,4 +109,4 @@ Apache License 2.0. The stylesheet shares the palette and layout from the author
 
 ## Renamed from System
 
-Before version 0.2.7 this plugin was called System, in the `rzv1dk/cockpit-system` repository (GitHub forwards the old address). Installing or updating Settings moves everything over by itself: the daily update schedule, logs and history, the standard web ports redirect and pages turned off with Disable. Then it deletes the old System copy and helper. The installer still accepts `system` as the plugin's name.
+Before version 0.2.7 this plugin was called System, in the `rzv1dk/cockpit-system` repository, which has been retired. Installing or updating Settings moves everything over by itself: the daily update schedule, logs and history, the standard web ports redirect and pages turned off with Disable. Then it deletes the old System copy and helper. The installer still accepts `system` as the plugin's name.
