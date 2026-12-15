@@ -206,7 +206,24 @@ do_cloud_sync() {
 
 finish_cloud_sync() {
     user_install "$1" cloud-sync || return 1
-    say "  Open Cloud Sync in Cockpit once with administrative access to install or update its job runner."
+    # Its root helper (from 1.5.0): installed as root, then it moves cron schedules to systemd timers and
+    # /etc/cloud-sync to /etc/cockpit-cloud-sync. Older releases leave this to the page.
+    helper="$1/cockpit-cloud-sync-runner"
+    if [ -f "$helper" ]; then
+        install -m 0755 "$helper" "$ROOT/usr/local/sbin/cockpit-cloud-sync-runner.new" || return 1
+        if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-cloud-sync-runner.new" || return 1; fi
+        mv "$ROOT/usr/local/sbin/cockpit-cloud-sync-runner.new" "$ROOT/usr/local/sbin/cockpit-cloud-sync-runner" || return 1
+        if [ -z "$ROOT" ]; then
+            if out=$("$ROOT/usr/local/sbin/cockpit-cloud-sync-runner" migrate 2>&1); then
+                printf '%s\n' "$out" | grep -q '"done": \[\]' || say "  moved over: $out"
+            else
+                say "  Cloud Sync could not move its schedules over yet: $out"
+                say "  Open Cloud Sync with administrative access to finish (a running job must end first)."
+            fi
+        fi
+    else
+        say "  Open Cloud Sync in Cockpit once with administrative access to install or update its job runner."
+    fi
 }
 
 do_settings() {
@@ -454,7 +471,7 @@ from_source() { # plugin source-folder version
         storage-console)
             storage_console_from_source "$2" "$3" || return 1 ;;
         cloud-sync)
-            stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run || return 1
+            stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
         settings)
             stage_files "$2" "$TMP/settings-stage" cockpit-kit.js plugin-update.js app.js system.js app.css index.html manifest.json README.md VERSION cockpit-settings-runner cockpit-notify || return 1
