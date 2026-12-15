@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ROOT = Path(os.environ.get("COCKPIT_NOTIFY_ROOT", "/"))
 CONFIG = ROOT / "etc/cockpit-updates/notify.json"
 STATE = ROOT / "var/lib/cockpit-updates/notify-state.json"
@@ -49,7 +49,17 @@ EVENTS = {
     "updates": ("Updates", []),       # failed package updates and release upgrades, from Updates' records
     "storage": ("Storage Console", []),  # the host health report: pools, disks and SMART
     "firewall": ("Network", []),      # the firewall being turned off
+    "stale-backups": ("Backups overdue", []),  # a scheduled Cloud Sync job with no successful run for N days
+    "disk": ("Disk space", []),                # a filesystem fuller than N percent
+    "restart": ("Restart needed", []),         # updates need a restart
+    "certificates": ("Certificates", []),      # a TLS certificate (Cockpit, Let's Encrypt, Caddy) expiring within N days
 }
+LIMITS = {"backupDays": (3, 1, 60), "diskPercent": (90, 50, 99), "certDays": (14, 1, 90)}  # default, lowest, highest
+CLOUD_SYNC_JOBS = [ROOT / "etc/cockpit-cloud-sync/jobs.json", ROOT / "etc/cloud-sync/jobs.json"]
+CLOUD_SYNC_HISTORY = [ROOT / "var/lib/cockpit-cloud-sync/history.tsv", ROOT / "var/lib/cloud-sync/history.tsv"]
+REBOOT_FLAG = ROOT / "run/reboot-required"
+CERT_GLOBS = ["etc/cockpit/ws-certs.d/*.cert", "etc/letsencrypt/live/*/cert.pem",
+              "var/lib/caddy/.local/share/caddy/certificates/*/*/*.crt"]
 STORAGE_FEEDS = [ROOT / "etc/cockpit-storage-console/health-feed.conf", ROOT / "etc/storage-console/health-feed.conf"]
 UFW_CONF = ROOT / "etc/ufw/ufw.conf"
 
@@ -81,13 +91,18 @@ def write_private(path, data, mode=0o600):
 def settings():
     data = read_json(CONFIG if CONFIG.exists() or not OLD_CONFIG.exists() else OLD_CONFIG, {})
     events = data.get("events") if isinstance(data.get("events"), dict) else {}
+    limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
+    def limit(key):
+        default, low, high = LIMITS[key]
+        value = limits.get(key, default)
+        return value if isinstance(value, int) and low <= value <= high else default
     return {"enabled": data.get("enabled") is True, "url": str(data.get("url") or ""), "token": str(data.get("token") or ""),
-            "events": {key: events.get(key, True) is not False for key in EVENTS}}
+            "events": {key: events.get(key, True) is not False for key in EVENTS}, "limits": {key: limit(key) for key in LIMITS}}
 
 
 def public(s):
     state = read_json(STATE, {})
-    return {"enabled": s["enabled"], "url": s["url"], "hasToken": bool(s["token"]), "events": s["events"],
+    return {"enabled": s["enabled"], "url": s["url"], "hasToken": bool(s["token"]), "events": s["events"], "limits": s["limits"],
             "labels": {k: v[0] for k, v in EVENTS.items()}, "lastSent": state.get("lastSent"), "lastError": state.get("lastError"),
             "version": VERSION}
 
@@ -210,7 +225,15 @@ def save(request, user):
         fail("The access token is one word of up to 500 characters.")
     events = request.get("events") if isinstance(request.get("events"), dict) else {}
     events = {key: events.get(key, current["events"][key]) is not False for key in EVENTS}
-    write_private(CONFIG, {"enabled": enabled, "url": url, "token": token, "events": events})
+    asked = request.get("limits") if isinstance(request.get("limits"), dict) else {}
+    limits = dict(current["limits"])
+    for key, (default, low, high) in LIMITS.items():
+        if key in asked:
+            value = asked[key]
+            if not isinstance(value, int) or not low <= value <= high:
+                fail(f"{key} must be a whole number from {low} to {high}.")
+            limits[key] = value
+    write_private(CONFIG, {"enabled": enabled, "url": url, "token": token, "events": events, "limits": limits})
     if enabled and not current["enabled"]:
         remember(since=int(time.time()))  # nothing from before notifications were turned on
     set_timer(enabled)
@@ -309,6 +332,65 @@ def storage_problems():
     return []
 
 
+def stale_backups(days):
+    """Scheduled, enabled Cloud Sync jobs whose last successful run is older than `days` (or that never succeeded
+    in that time since they were first run)."""
+    jobs = next((read_json(p, {}) for p in CLOUD_SYNC_JOBS if p.exists()), {})
+    history = next((p for p in CLOUD_SYNC_HISTORY if p.exists()), None)
+    if not jobs or not history:
+        return []
+    last_ok, first = {}, {}
+    try:
+        for line in history.read_text(errors="replace").splitlines()[-20000:]:
+            f = line.split("\t")
+            if len(f) >= 4 and f[1].isdigit():
+                first.setdefault(f[0], int(f[1]))
+                if f[3] == "ok":
+                    last_ok[f[0]] = max(last_ok.get(f[0], 0), int(f[1]))
+    except OSError:
+        return []
+    now, out = time.time(), []
+    for job in jobs.get("jobs", []):
+        if not isinstance(job, dict) or job.get("enabled") is False or not (job.get("schedules") or (jobs.get("schedules") or {}).get(job.get("id"))):
+            continue
+        ident = job.get("id")
+        since = last_ok.get(ident) or first.get(ident)
+        if since and now - since > days * 86400:
+            out.append({"id": ident, "name": str(job.get("name") or ident)[:80], "last": last_ok.get(ident)})
+    return out
+
+
+def full_disks(percent):
+    try:
+        out = subprocess.run(["df", "-P", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "efivarfs"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    disks = []
+    for line in out.splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 6 and f[4].endswith("%") and f[4][:-1].isdigit():
+            disks.append({"mount": " ".join(f[5:]), "used": int(f[4][:-1])})
+    return disks
+
+
+def expiring_certificates(days):
+    found = []
+    for pattern in CERT_GLOBS:
+        for path in sorted(ROOT.glob(pattern)):
+            if path.name == "0-self-signed.cert" or path.is_symlink() and not path.exists():
+                continue  # Cockpit renews its own self-signed certificate
+            try:
+                out = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", str(path)], capture_output=True, text=True, timeout=15).stdout
+                end = datetime.datetime.strptime(out.strip().split("=", 1)[1], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+            except (OSError, IndexError, ValueError, subprocess.TimeoutExpired):
+                continue
+            left = (end - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 86400
+            if left < days:
+                found.append({"path": "/" + str(path.relative_to(ROOT)), "end": end.strftime("%d %b %Y"), "days": int(left)})
+    return found
+
+
 def firewall_enabled():
     try:
         return re.search(r"^ENABLED=(\S+)", UFW_CONF.read_text(), re.M).group(1).lower() == "yes"
@@ -349,11 +431,55 @@ def watch():
             messages.append((f"Firewall turned off on {host()}", f"The ufw firewall on {host()} is no longer enabled. See Network > Firewall in Cockpit."))
         if on is not None:
             state["firewall"] = on
+    limits = s["limits"]
+    if s["events"]["stale-backups"]:
+        alerted = state.get("staleBackups") or {}
+        current = {}
+        for job in stale_backups(limits["backupDays"]):
+            current[job["id"]] = alerted.get(job["id"], 0)
+            if not alerted.get(job["id"]):
+                when = datetime.datetime.fromtimestamp(job["last"]).strftime("%d %b %H:%M") if job["last"] else "not in that time"
+                messages.append((f"Backup overdue on {host()}: {job['name']}", f"{job['name']} has not finished successfully for over {limits['backupDays']} days (last success: {when}). See Cloud Sync in Cockpit on {host()}."))
+                current[job["id"]] = now
+        state["staleBackups"] = current  # a job that succeeds again drops out, and is reported again if it falls behind later
+    if s["events"]["disk"]:
+        alerted = set(state.get("fullDisks") or [])
+        still = set()
+        for d in full_disks(limits["diskPercent"]):
+            if d["used"] >= limits["diskPercent"]:
+                still.add(d["mount"])
+                if d["mount"] not in alerted:
+                    messages.append((f"Disk space low on {host()}: {d['mount']}", f"{d['mount']} is {d['used']}% full (alert at {limits['diskPercent']}%)."))
+            elif d["mount"] in alerted and d["used"] >= limits["diskPercent"] - 5:
+                still.add(d["mount"])  # not reported again until it has clearly recovered
+        state["fullDisks"] = sorted(still)
+    if s["events"]["restart"]:
+        needed = REBOOT_FLAG.exists()
+        if needed and not state.get("restartNeeded"):
+            packages = ""
+            try:
+                packages = (ROOT / "run/reboot-required.pkgs").read_text()[:1000].strip().replace("\n", ", ")
+            except OSError:
+                pass
+            messages.append((f"Restart needed on {host()}", "Updates need a restart to take effect" + (f" ({packages})" if packages else "") +
+                             ". Restart the server, or set Restart when needed in Updates > Automatic Updates.", "warning"))
+        state["restartNeeded"] = needed
+    if s["events"]["certificates"]:
+        alerted = state.get("certificates") or {}
+        current = {}
+        for c in expiring_certificates(limits["certDays"]):
+            key = f"{c['path']}|{c['end']}"
+            current[key] = 1
+            if key not in alerted:
+                messages.append((f"Certificate expiring on {host()}", f"{c['path']} expires on {c['end']} ({max(c['days'], 0)} days)." if c["days"] >= 0
+                                 else f"{c['path']} expired on {c['end']}."))
+        state["certificates"] = current
     state["checked"] = now
     write_private(STATE, state)
     sent = 0
-    for title, message in messages[:20]:  # a flood is cut short; the rest are in each plugin's Logs
-        deliver(s, title, message)
+    for item in messages[:20]:  # a flood is cut short; the rest are in each plugin's Logs
+        title, message = item[0], item[1]
+        deliver(s, title, message, item[2] if len(item) > 2 else "error")
         sent += 1
     return {"sent": sent}
 

@@ -529,13 +529,21 @@ function notifyPanel() {
     const enabled = h("input", { type: "checkbox", checked: n.enabled });
     const url = h("input", { type: "url", class: "wide", value: n.url, placeholder: "https://ntfy.sh/your-private-topic", "aria-label": "Send to" });
     const token = h("input", { type: "password", class: "wide", placeholder: n.hasToken ? "Saved; type to replace" : "Optional", autocomplete: "off", "aria-label": "Access token" });
-    const events = Object.entries(n.labels).map(([key, label]) => h("label", { class: "check notify-event" },
-        h("input", { type: "checkbox", value: key, checked: n.events[key] }), " ", label,
-        h("span", { class: "sub" }, ` · ${{ tasks: "a scheduled task fails", webhooks: "a webhook's command fails", backups: "a backup or sync job fails",
-            media: "an encode, audio or TV Shows job fails", updates: "a package update or release upgrade fails",
-            storage: "a pool, disk or SMART check reports a problem", firewall: "the firewall is turned off" }[key] || ""}`)));
+    const limits = n.limits || { backupDays: 3, diskPercent: 90, certDays: 14 };
+    const limitInput = (key, min, max, unit) => h("span", { class: "notify-limit" }, h("input", { type: "number", class: "short", min, max, value: limits[key],
+        "aria-label": key, "data-limit": key }), ` ${unit}`);
+    const WHEN = { tasks: "a scheduled task fails", webhooks: "a webhook's command fails", backups: "a backup or sync job fails",
+        media: "an encode, audio or TV Shows job fails", updates: "a package update or release upgrade fails",
+        storage: "a pool, disk or SMART check reports a problem", firewall: "the firewall is turned off",
+        "stale-backups": ["a scheduled backup hasn't succeeded for", limitInput("backupDays", 1, 60, "days")],
+        disk: ["a filesystem is fuller than", limitInput("diskPercent", 50, 99, "%")],
+        restart: "updates need a restart",
+        certificates: ["a certificate (Cockpit, Let's Encrypt, Caddy) expires within", limitInput("certDays", 1, 90, "days")] };
+    const events = Object.entries(n.labels).map(([key, label]) => h("div", { class: "notify-event" }, h("label", { class: "check" },
+        h("input", { type: "checkbox", value: key, checked: n.events[key] }), " ", label), h("span", { class: "sub" }, " · ", WHEN[key] || "")));
     const settings = () => ({ enabled: enabled.checked, url: url.value.trim(), ...(token.value ? { token: token.value.trim() } : {}),
-        events: Object.fromEntries(events.map(l => { const box = l.querySelector("input"); return [box.value, box.checked] })) });
+        events: Object.fromEntries(events.map(l => { const box = l.querySelector("input[type=checkbox]"); return [box.value, box.checked] })),
+        limits: Object.fromEntries(events.flatMap(l => [...l.querySelectorAll("input[data-limit]")].map(i => [i.dataset.limit, Number(i.value)]))) });
     const save = async test => {
         state.notifyBusy = true; render();
         try {

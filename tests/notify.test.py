@@ -102,4 +102,55 @@ with tempfile.TemporaryDirectory() as folder:
     # Changes are recorded in Updates' Logs.
     actions = [json.loads(p.read_text())["action"] for p in logs.glob("*.json")]
     assert "Notifications: turned off" in actions, actions
-print("Notifications: settings, private token, takeover of task alerts, per-event sending, and watch (journal failures, failed updates, storage problems, firewall off, each once) tests passed.")
+    # The newer checks: a backup that hasn't succeeded for N days, a full disk, a restart needed, a certificate expiring.
+    sent.clear()
+    n.save({"enabled": True, "url": "https://ntfy.example/alerts", "limits": {"backupDays": 2, "diskPercent": 80, "certDays": 30},
+            "events": {k: k in ("stale-backups", "disk", "restart", "certificates") for k in n.EVENTS}}, "tester")
+    for bad in ({"limits": {"diskPercent": 120}}, {"limits": {"backupDays": "3"}}):
+        try:
+            n.save({"enabled": True, "url": "https://ntfy.example/alerts", **bad}, "tester")
+            raise AssertionError(f"accepted {bad}")
+        except RuntimeError:
+            pass
+    assert n.main(["status"])["limits"] == {"backupDays": 2, "diskPercent": 80, "certDays": 30}
+    jobs = root / "etc/cockpit-cloud-sync/jobs.json"
+    jobs.parent.mkdir(parents=True)
+    jobs.write_text(json.dumps({"jobs": [{"id": "photos", "name": "Photos", "enabled": True, "schedules": [{"type": "daily"}]},
+                                         {"id": "docs", "name": "Docs", "enabled": True, "schedules": [{"type": "daily"}]},
+                                         {"id": "manual", "name": "Manual only", "enabled": True, "schedules": []}]}))
+    hist = root / "var/lib/cockpit-cloud-sync/history.tsv"
+    hist.parent.mkdir(parents=True)
+    now = int(time.time())
+    hist.write_text(f"photos\t{now - 5 * 86400}\t{now - 5 * 86400}\tok\t0\tschedule\tts\t\n"
+                    f"photos\t{now - 3600}\t{now - 3600}\tfailed\t1\tschedule\tts\t\n"
+                    f"docs\t{now - 3600}\t{now - 3600}\tok\t0\tschedule\tts\t\n"
+                    f"manual\t{now - 30 * 86400}\t{now - 30 * 86400}\tok\t0\tmanual\tts\t\n")
+    n.full_disks = lambda p: [{"mount": "/", "used": 40}, {"mount": "/srv/data", "used": 91}]
+    (root / "run").mkdir(exist_ok=True)
+    (root / "run/reboot-required").write_text("*** System restart required ***\n")
+    (root / "run/reboot-required.pkgs").write_text("linux-image-6.8.0-50\n")
+    certs = root / "etc/letsencrypt/live/example.org"
+    certs.mkdir(parents=True)
+    import subprocess as sp
+    real_run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(certs / "key.pem"), "-out", str(certs / "cert.pem"),
+              "-days", "5", "-subj", "/CN=example.org"], capture_output=True, check=True)
+    n.subprocess.run = real_run
+    n.journal_failures = lambda patterns, since: []
+    n.watch()
+    titles = [t for t, _, _ in sent]
+    assert any("Backup overdue" in t and "Photos" in t for t in titles) and not any("Docs" in t or "Manual" in t for t in titles), titles
+    assert any("Disk space low" in t and "/srv/data" in t for t in titles) and not any(t.endswith(": /") for t in titles), titles
+    assert any(t.startswith("Restart needed") for t in titles) and "linux-image" in next(m for t, m, _ in sent if t.startswith("Restart needed"))
+    assert any(t.startswith("Certificate expiring") for t in titles) and "/etc/letsencrypt/live/example.org/cert.pem" in next(m for t, m, _ in sent if t.startswith("Certificate"))
+    assert next(l for t, _, l in sent if t.startswith("Restart needed")) == "warning"
+    # Each is reported once, not on every check.
+    sent.clear()
+    n.watch()
+    assert sent == [], sent
+    # Once things recover and go wrong again, they are reported again.
+    (root / "run/reboot-required").unlink()
+    n.watch()
+    (root / "run/reboot-required").write_text("*** System restart required ***\n")
+    n.watch()
+    assert [t for t, _, _ in sent if t.startswith("Restart needed")], sent
+print("Notifications: settings, private token, takeover of task alerts, per-event sending, and watch (journal failures, failed updates, storage problems, firewall off, overdue backups, disk space, restart needed, expiring certificates, each once) tests passed.")

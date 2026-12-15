@@ -95,8 +95,10 @@ const FEED = {timezone: "Etc/UTC", hours: 24, level: "warning", truncated: false
 const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result: "success", exit: "0", lines: 3},
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 const NOTIFY = {enabled: false, url: "", hasToken: false, version: "1.0.0", lastSent: null, lastError: null,
-    events: {tasks: true, webhooks: true, backups: true, media: true, updates: true, storage: true, firewall: true},
-    labels: {tasks: "Scheduled Tasks", webhooks: "Webhooks", backups: "Cloud Sync", media: "Media Manager", updates: "Updates", storage: "Storage Console", firewall: "Network"}};
+    events: {tasks: true, webhooks: true, backups: true, media: true, updates: true, storage: true, firewall: true, "stale-backups": true, disk: true, restart: true, certificates: true},
+    labels: {tasks: "Scheduled Tasks", webhooks: "Webhooks", backups: "Cloud Sync", media: "Media Manager", updates: "Updates", storage: "Storage Console", firewall: "Network",
+             "stale-backups": "Backups overdue", disk: "Disk space", restart: "Restart needed", certificates: "Certificates"},
+    limits: {backupDays: 3, diskPercent: 90, certDays: 14}};
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
     if (argv[0] === "/usr/local/sbin/cockpit-scheduled-tasks-runner" && argv[1] === "tasks") return JSON.stringify(TASKS);
@@ -243,16 +245,18 @@ with tempfile.TemporaryDirectory() as folder:
         page.goto(f"{base}?n=71#/settings")
         # Notifications: one address for every plugin, the token never shown, and a test message.
         page.wait_for_selector(".panel:has-text('Notifications') input[aria-label='Send to']", timeout=10000)
-        assert page.locator(".notify-event").count() == 7
+        assert page.locator(".notify-event").count() == 11
         page.check(".panel:has-text('Notifications') label.check:has-text('Send notifications') input")
         page.fill("input[aria-label='Send to']", "https://ntfy.example/alerts")
         page.fill("input[aria-label='Access token']", "tk_test")
-        page.uncheck(".notify-event:has-text('Media Manager') input")
+        page.uncheck(".notify-event:has-text('Media Manager') input[type=checkbox]")
+        page.fill("input[data-limit=diskPercent]", "85")
         page.click("button:text-is('Save and send a test')")
         page.wait_for_function("window.notifyTested", timeout=10000)
         saved = page.evaluate("window.savedNotify")
         assert saved["enabled"] and saved["url"] == "https://ntfy.example/alerts" and saved["token"] == "tk_test", saved
         assert saved["events"]["media"] is False and saved["events"]["backups"] is True, saved
+        assert saved["limits"] == {"backupDays": 3, "diskPercent": 85, "certDays": 14}, saved
         assert page.locator(".panel-title:text-is('About')").count() == 1
         page.click("button:text-is('Open Port forwarding')")
         assert page.evaluate("window.jumped") == "/cockpit-network/forwarding"
