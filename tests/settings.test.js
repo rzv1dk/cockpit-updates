@@ -24,6 +24,10 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert.deepStrictEqual(calls.at(-1).args,["/usr/local/sbin/cockpit-updates-runner","configuration"]);
     assert.strictEqual(calls.at(-1).opts.superuser,undefined);
     assert.throws(()=>SYS.start("release","unsafe"),/Invalid target/);
+    assert.throws(()=>SYS.start("app-install","../emby"),/Invalid app/);
+    assert.throws(()=>SYS.start("app-wipe","emby"),/Invalid operation/);
+    await SYS.start("app-update","emby");
+    assert.deepStrictEqual(calls.at(-1).args.slice(-2),["app-update","emby"]);
     assert.throws(()=>SYS.schedule("enable","25:70"),/valid/);
     await SYS.start("update");
     assert.strictEqual(calls.at(-1).args[0],"systemd-run");
@@ -33,7 +37,10 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     let captured,started=[];
     ctx.capture=(...a)=>{captured=a};ctx.start=(...a)=>{started.push(a);return Promise.resolve()};
     vm.runInContext('modal=(...a)=>capture(...a); SYS.start=(...a)=>start(...a); refresh=async()=>{}; toast=()=>{}; render=()=>{};',ctx);
-    ctx.d={version:"0.13.0",os:{id:"ubuntu",version:"26.04",name:"Ubuntu",host:"test"},cron:"active",cronEnabled:"enabled",schedule:{enabled:false,time:"02:30"},preflight:{ready:true,fresh:true,target:"26.10",os:{version:"26.04",host:"test"},errors:[],warnings:[]},running:null,releaseTool:true};
+    ctx.d={version:fs.readFileSync(path.join(__dirname,"..","VERSION"),"utf8").trim(),os:{id:"ubuntu",version:"26.04",name:"Ubuntu",host:"test"},cron:"active",cronEnabled:"enabled",schedule:{enabled:false,time:"02:30"},preflight:{ready:true,fresh:true,target:"26.10",os:{version:"26.04",host:"test"},errors:[],warnings:[]},running:null,releaseTool:true};
+    ctx.n={...ctx.d,preflight:{ready:false,fresh:true,target:null,newest:"Ubuntu 26.10 is the newest release. The next one, 27.04, is usually out in April 2027; run the preflight again then.",os:{version:"26.10",host:"test"},errors:[],warnings:[]}};
+    const newestText=nodes(vm.runInContext("release(n)",ctx)).map(words).join(" ");
+    assert(newestText.includes("Already on the newest release")&&newestText.includes("27.04")&&!newestText.includes("Preflight blocked"),newestText);
     let page=vm.runInContext("release(d)",ctx);
     let button=nodes(page).find(n=>n.tag==="button"&&words(n).includes("Start Ubuntu release upgrade"));
     assert(button&&!button.disabled);

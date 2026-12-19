@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.13.0";
+const VERSION = "0.14.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -23,6 +23,7 @@ const ICONS = {
     logo: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M8 10l3 3 5-6"/>',
     overview: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     updates: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+    apps: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M17.5 14v7M14 17.5h7"/>',
     release: '<path d="M12 20V8M6 14l6-6 6 6M5 4h14"/>',
     schedule: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
     tasks: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M8 14l2 2 4-4"/>',
@@ -340,7 +341,8 @@ function updateScheduleSummary(d) {
                 h("td", {}, time(row.last)), h("td", {}, time(row.result)), h("td", {}, row.reboot))))));
 }
 const ACTION_NAMES = { update: "Refresh package lists", upgrade: "Install updates", preview: "Preview updates", scheduled: "Scheduled updates",
-    preflight: "Release preflight", release: "Release upgrade", restart: "Restart to finish updates", "restart-window": "Restart window changed" };
+    preflight: "Release preflight", release: "Release upgrade", restart: "Restart to finish updates", "restart-window": "Restart window changed",
+    "app-install": "Install app", "app-update": "Update app", "app-remove": "Remove app" };
 function overview(d) {
     const p = state.packages, r = state.releaseAvailable, n = state.notify;
     if (!n && !state.notifyBusy && !state.notifyError) { state.notifyBusy = true; void loadNotify().finally(() => { state.notifyBusy = false }) }
@@ -413,12 +415,68 @@ function release(d) {
             button("Run preflight", preflightStart, { disabled: d.version !== VERSION || !["debian", "ubuntu"].includes(d.os.id) || state.busy || state.packagesBusy || state.releaseBusy || !!d.running }),
             d.os.id === "ubuntu" && !d.releaseTool ? banner("warn", "The Ubuntu release upgrader is not installed. Install ubuntu-release-upgrader-core before running a release upgrade.") : null,
             p ? [
-                h("p", {}, p.ready && p.fresh ? badge(`Ready for Ubuntu ${p.target}`, "ok") : badge(p.ready ? "Preflight expired" : "Preflight blocked", "bad")),
+                p.newest && !(p.errors || []).length ? [h("p", {}, badge("Already on the newest release", "ok")), h("p", {}, p.newest)]
+                    : h("p", {}, p.ready && p.fresh ? badge(`Ready for Ubuntu ${p.target}`, "ok") : badge(p.ready ? "Preflight expired" : "Preflight blocked", "bad")),
                 (p.errors || []).map(x => h("p", { class: "err" }, x)),
                 (p.warnings || []).map(x => h("p", { class: "help" }, x)),
             ] : h("p", { class: "help" }, "No preflight has been run."),
             h("p", {}, button("Start Ubuntu release upgrade", () => releaseStart(d), { kind: "danger solid", disabled: !ready || state.busy || state.packagesBusy || state.releaseBusy || !!d.running })),
             h("p", { class: "help" }, "Only the next release offered by the official tool is supported; reaching a later version may require multiple upgrades. Preflight does not verify backups, predict release-upgrade package removals, validate third-party repositories or guarantee upgrade success."))];
+}
+/* Apps: common server apps, each installed, updated and removed with one click. */
+async function loadApps(check = false) {
+    if (state.appsBusy) return;
+    state.appsBusy = true; state.appsError = ""; render();
+    try { state.apps = await SYS.apps(check) }
+    catch (e) { state.appsError = e.message }
+    finally { state.appsBusy = false; render() }
+}
+function appAction(app, action) {
+    const verbs = { install: ["Install", `Install ${app.name}? It is downloaded from ${app.source.startsWith("https://") ? "its publisher's GitHub releases" : "Ubuntu's packages"}, with what it needs, and set up as a service that starts with the server (port ${app.port}).`],
+        update: ["Update", `Update ${app.name} from ${app.version} to ${app.latest}? It restarts; its settings and data are kept.`],
+        remove: ["Remove", `Remove ${app.name}? Its service stops and its program is removed. Its settings and data are kept, so installing it again picks them up.`] };
+    const [label, message] = verbs[action];
+    modal(`${label} ${app.name}`, h("p", {}, message), label, async () => {
+        try {
+            await SYS.start(`app-${action}`, app.id);
+            toast(`${label} ${app.name} started; its progress is under Logs.`);
+            await refresh();
+            setTimeout(() => { void refresh(); void loadApps() }, 4000);
+        } catch (e) { toast(e.message, true) }
+    });
+}
+function appsPage(d) {
+    if (!state.apps && !state.appsBusy && !state.appsError) void loadApps();
+    const list = state.apps?.apps || [];
+    const busy = !!d.running || state.busy;
+    const openUrl = a => `http://${window.location.hostname}:${a.port}${a.path}`;
+    const status = a => !a.installed ? badge("Not installed")
+        : a.update ? badge(`Update: v${a.latest}`, "warn")
+        : a.service && !a.service.active ? badge(a.service.state === "failed" ? "Failed" : "Stopped", "bad") : badge("Running", "ok");
+    const checked = state.apps?.checked ? new Date(state.apps.checked * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+    return [title("Apps", "Install, update and remove common server apps with one click: each with what it needs, as a service that starts with the server."), warnings(d),
+        d.running ? banner("info", `${ACTION_NAMES[d.running.action] || d.running.action}${d.running.target ? `: ${d.running.target}` : ""} is running. Its progress is under Logs.`) : null,
+        state.appsError ? banner("bad", state.appsError) : null,
+        panel("Apps",
+            h("div", { class: "toolbar" },
+                button(state.appsBusy ? "Checking…" : "Check for new versions", () => void loadApps(true), { disabled: state.appsBusy }),
+                h("span", { class: "sub" }, checked ? `Newest versions checked ${checked}.` : "")),
+            !list.length ? h("p", {}, state.appsBusy ? "Loading…" : "") :
+            h("table", { class: "grid apps-table" }, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Status"), h("th", {}, "Version"), h("th", {}, ""))),
+                h("tbody", {}, list.map(a => h("tr", { "data-app": a.id },
+                    h("td", {}, h("div", { class: "app-name" }, a.name), h("div", { class: "sub" }, a.description),
+                        a.notes.map(n => h("div", { class: "sub app-note" }, n)),
+                        h("div", { class: "sub" }, a.source.startsWith("https://") ? h("a", { href: a.source, target: "_blank", rel: "noopener" }, a.source.replace("https://github.com/", "GitHub: ")) : a.source)),
+                    h("td", { class: "nowrap" }, status(a)),
+                    h("td", { class: "nowrap" }, a.installed ? `v${a.version}` : "", h("div", { class: "sub" }, a.latest ? `newest v${a.latest}` : a.latestError ? "couldn't check" : "")),
+                    h("td", { class: "act" },
+                        a.installed && a.service?.active ? h("a", { class: "btn", href: openUrl(a), target: "_blank", rel: "noopener" }, "Open") : null,
+                        !a.installed ? button("Install", () => appAction(a, "install"), { kind: "primary", disabled: busy }) : null,
+                        a.update ? button(`Update to v${a.latest}`, () => appAction(a, "update"), { kind: "primary", disabled: busy }) : null,
+                        a.installed ? button("Remove", () => appAction(a, "remove"), { kind: "danger", disabled: busy }) : null)))))),
+        h("p", { class: "help" }, "Apps come from their publishers: Emby, Prowlarr, Sonarr and Radarr from their GitHub releases (checked against the SHA-256 GitHub publishes), qBittorrent from Ubuntu's packages, which Package Updates keeps up to date. "
+            + "Each runs under its own account in the media group, so they can share download and library folders: give that group access to those folders (Storage Console can). Prowlarr, Sonarr and Radarr also update themselves from their own System pages."),
+    ];
 }
 function schedulePage(d) {
     return [title("Automatic Updates", "Manage this plugin's update schedule without changing other schedulers."), warnings(d),
@@ -971,10 +1029,10 @@ function pluginsPage() {
         state.admin !== true && canInstall ? banner("warn", "Turn on administrative access in Cockpit's top bar to install updates.") : null];
 }
 
-const pages = { overview, updates, release, schedule: schedulePage, logs: logsPage, tasks: () => movedPage("tasks"), webhooks: () => movedPage("webhooks"), firewall: firewallMovedPage, plugins: pluginsPage, settings: settingsPage };
+const pages = { overview, updates, apps: appsPage, release, schedule: schedulePage, logs: logsPage, tasks: () => movedPage("tasks"), webhooks: () => movedPage("webhooks"), firewall: firewallMovedPage, plugins: pluginsPage, settings: settingsPage };
 /* Overview stands alone at the top, as in Storage Console and Cloud Sync. */
-const NAV = [[null, ["overview"]], ["Updates", ["updates", "release", "schedule"]], ["System", ["logs", "plugins", "settings"]]];
-const labels = { overview: "Overview", updates: "Package Updates", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", tasks: "Scheduled tasks", webhooks: "Webhooks", firewall: "Firewall", plugins: "Plugins", settings: "Settings" };
+const NAV = [[null, ["overview"]], ["Updates", ["updates", "apps", "release", "schedule"]], ["System", ["logs", "plugins", "settings"]]];
+const labels = { overview: "Overview", updates: "Package Updates", apps: "Apps", release: "Release Upgrade", schedule: "Automatic Updates", logs: "Logs", tasks: "Scheduled tasks", webhooks: "Webhooks", firewall: "Firewall", plugins: "Plugins", settings: "Settings" };
 function render() {
     const root = document.getElementById("app");
     if (!root) return;

@@ -53,13 +53,17 @@ const SYS = (() => {
         if (action === "enable" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error("Enter a valid HH:MM time.");
         return run([RUNNER, "restart-window", action, ...(action === "enable" ? [time] : [])]);
     };
+    const APP_ACTIONS = ["app-install", "app-update", "app-remove"];
     const start = (action, target = "") => {
-        if (!["update", "upgrade", "preview", "preflight", "release"].includes(action)) throw new Error("Invalid operation.");
+        if (![...["update", "upgrade", "preview", "preflight", "release"], ...APP_ACTIONS].includes(action)) throw new Error("Invalid operation.");
         if (action === "release" && !/^\d{2}\.\d{2}$/.test(target)) throw new Error("Invalid target release.");
+        if (APP_ACTIONS.includes(action) && !/^[a-z][a-z0-9-]{1,31}$/.test(target)) throw new Error("Invalid app.");
         const unit = `cockpit-updates-${action}-${Date.now()}`;
         return run(["systemd-run", "--quiet", "--no-block", "--collect", `--unit=${unit}`,
-            `--description=Cockpit Updates ${action}`, RUNNER, action, ...(action === "release" ? [target] : [])]);
+            `--description=Cockpit Updates ${action}${target ? ` ${target}` : ""}`, RUNNER, action, ...(target ? [target] : [])]);
     };
+    /* The app catalogue: what's installed, the newest versions (check asks the publishers again now). */
+    const apps = async (check = false) => JSON.parse(await run([RUNNER, "apps", ...(check ? ["check"] : [])]));
     /* The Cockpit plugins this page manages: Cockpit package name, GitHub repository and
        where each keeps its version. Updates for the others are made in their own Settings. */
     // versionFile: where each repository's main branch states its version; installer: the
@@ -192,5 +196,5 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
     }
     return { restartWindow, notifyStatus, notifySave, notifyTest, status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
-        listExtracts, downloadUrl, schedule, start, webRedirect, scheduledTasks, logsFeed };
+        listExtracts, downloadUrl, schedule, start, apps, webRedirect, scheduledTasks, logsFeed };
 })();

@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="cockpit-updates-test-") as folder:
         if args[0] == "apt-mark":
             return 0, "held-package\n" if hold[0] else ""
         if args[0] == "do-release-upgrade":
-            return 0, f"New release '{offered[0]}' available.\n"
+            return (1, "Checking for a new Ubuntu release\nNo new release found.\n") if offered[0] is None else (0, f"New release '{offered[0]}' available.\n")
         if "--simulate" in args:
             return 0, "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n"
         return 0, "Updated indexes\n"
@@ -107,6 +107,11 @@ with tempfile.TemporaryDirectory(prefix="cockpit-updates-test-") as folder:
     except RuntimeError:
         pass
     assert not any(a[0] == "execute" and a[1][0] == "do-release-upgrade" for a in calls)
+    offered[0] = None  # already on the newest release: no blocker, a note on when the next one comes
+    m.job("preflight")
+    pre = json.loads((m.STATE / "preflight.json").read_text())
+    assert not pre["ready"] and not pre["errors"] and pre["newest"] and "is the newest release" in pre["newest"], pre
+    offered[0] = "26.10"
     m.job("preflight")
     pre = json.loads((m.STATE / "preflight.json").read_text())
     assert pre["ready"] and pre["target"] == "26.10"
@@ -348,3 +353,77 @@ with tempfile.TemporaryDirectory(prefix="cockpit-updates-restart-") as folder:
     finally:
         m.subprocess.run = real_run
 print("Security updates and restart window tests passed.")
+
+# Apps: the release lookup, the checksum check, status and versions.
+import hashlib as _hl, io as _io, tempfile as _tf, json as _json
+release = {"tag_name": "4.10.1.0", "assets": [
+    {"name": "emby-server-deb_4.10.1.0_arm64.deb", "browser_download_url": "https://github.com/x/emby-server-deb_4.10.1.0_arm64.deb"},
+    {"name": "emby-server-deb_4.10.1.0_amd64.deb", "browser_download_url": "https://github.com/MediaBrowser/Emby.Releases/releases/download/4.10.1.0/emby-server-deb_4.10.1.0_amd64.deb",
+     "digest": "sha256:" + "ab" * 32}]}
+m.https_get = lambda url, limit=0, accept="": _json.dumps(release).encode()
+assert m.latest_release(m.APPS["emby"], "amd64") == ("4.10.1.0", release["assets"][1]["browser_download_url"], "ab" * 32)
+release = {"tag_name": "v2.1.0.5000", "assets": [{"name": "Prowlarr.master.2.1.0.5000.linux-core-x64.tar.gz", "browser_download_url": "https://github.com/p/P.tar.gz"},
+                                                {"name": "Prowlarr.master.2.1.0.5000.linux-musl-core-x64.tar.gz", "browser_download_url": "https://github.com/p/M.tar.gz"}]}
+assert m.latest_release(m.APPS["prowlarr"], "amd64") == ("2.1.0.5000", "https://github.com/p/P.tar.gz", None), "no digest: none to check"
+release = {"tag_name": "v4.0.15.2941", "assets": [{"name": "Sonarr.main.4.0.15.2941.linux-x64.tar.gz", "browser_download_url": "https://github.com/s/S.tar.gz", "digest": "sha256:" + "cd" * 32}]}
+assert m.latest_release(m.APPS["sonarr"], "amd64")[0] == "4.0.15.2941"
+try:
+    m.latest_release(m.APPS["sonarr"], "armhf")
+    raise AssertionError("no armhf file")
+except RuntimeError as e:
+    assert "no file for armhf" in str(e)
+release = {"tag_name": "x", "assets": [{"name": "Radarr.master.5.20.0.1.linux-core-x64.tar.gz", "browser_download_url": "https://evil.example/R.tar.gz"}]}
+try:
+    m.latest_release(m.APPS["radarr"], "amd64")
+    raise AssertionError("files only from GitHub")
+except RuntimeError:
+    pass
+assert m.version_tuple("4.10.1.0") > m.version_tuple("4.9.5.0") and m.version_tuple("5.0.0.1") > m.version_tuple("4.99")
+# The download is checked against GitHub's SHA-256, and refused when it differs.
+with _tf.TemporaryDirectory() as cache:
+    m.APPS_CACHE = Path(cache)
+    payload = b"release file"
+    class Response(_io.BytesIO):
+        def geturl(self): return "https://objects.githubusercontent.com/x"
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    real_open = m.urllib.request.urlopen
+    m.urllib.request.urlopen = lambda request, timeout=0: Response(payload)
+    log = _io.StringIO()
+    good = m.download("https://github.com/a/b/file.tar.gz", _hl.sha256(payload).hexdigest(), log)
+    assert good.read_bytes() == payload and "checked against GitHub's" in log.getvalue()
+    try:
+        m.download("https://github.com/a/b/file.tar.gz", "00" * 32, log)
+        raise AssertionError("accepted a wrong checksum")
+    except RuntimeError as e:
+        assert "doesn't match" in str(e) and not (Path(cache) / "file.tar.gz").exists()
+    m.urllib.request.urlopen = real_open
+# Status: installed versions, updates and notes, without asking GitHub when the newest versions were checked recently.
+with _tf.TemporaryDirectory() as state:
+    m.STATE = Path(state)
+    (m.STATE / "apps-latest.json").write_text(_json.dumps({"checked": __import__("time").time(), "apps": {
+        "emby": {"version": "4.10.1.0"}, "qbittorrent": {"version": "5.1.2-1"}, "prowlarr": {"version": "2.1.0.5000"},
+        "sonarr": {"error": "rate limited"}, "radarr": {"version": "5.20.0.1"}}}))
+    m.deb_arch = lambda: "amd64"
+    m.latest_release = lambda app, arch: (_ for _ in ()).throw(AssertionError("asked GitHub although the check is recent"))
+    m.deb_version = lambda package: {"emby-server": "4.9.5.0", "qbittorrent-nox": "5.1.2-1"}.get(package)
+    m.installed_version = (lambda real: lambda app_id, app: "2.1.0.5000" if app_id == "prowlarr" else None if app["kind"] == "servarr" else real(app_id, app))(m.installed_version)
+    m.capture = (lambda real: lambda args, timeout=180, limit=65536: (0, "lxc\n") if args[0] == "systemd-detect-virt"
+                 else (0, "active\n") if args[:2] == ["systemctl", "is-active"] else (0, "enabled\n") if args[:2] == ["systemctl", "is-enabled"] else real(args, timeout, limit))(m.capture)
+    info = {a["id"]: a for a in m.apps_info()["apps"]}
+    assert info["emby"]["installed"] and info["emby"]["update"] and info["emby"]["latest"] == "4.10.1.0"
+    assert any("Proxmox" in n for n in info["emby"]["notes"]) == (not Path("/dev/dri").exists())
+    assert info["qbittorrent"]["installed"] and not info["qbittorrent"]["update"], "same Ubuntu package version"
+    assert info["prowlarr"]["installed"] and not info["prowlarr"]["update"] and info["prowlarr"]["service"]["active"]
+    assert not info["sonarr"]["installed"] and info["sonarr"]["latestError"] == "rate limited" and info["radarr"]["service"] is None
+for bad in ("../x", "Emby", "nope"):
+    try:
+        m.app_job("install", bad, _io.StringIO())
+        raise AssertionError(f"accepted {bad}")
+    except RuntimeError:
+        pass
+print("Apps: release lookup, checksum check, status and versions tests passed.")
+
+# Preflight: on the newest release there is nothing to upgrade to, which is not a blocker.
+assert "27.04" in m.newest_release_note("26.10", "normal") and "28.04 LTS" in m.newest_release_note("26.10", "lts")
+print("Preflight newest-release note tests passed.")

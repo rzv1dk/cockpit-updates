@@ -25,6 +25,25 @@ Updates (called Settings until 0.8.0, and System before 0.2.7; the repository an
 - Every plugin in this collection shows its installed version on its **Overview**, beside the newest on GitHub (the latest release, or the main branch if it is newer; checked once an hour, or on **Check again**). When a newer one is there, **Update now** updates that plugin with this installer, shows the output, and offers **Reload Cockpit** to load it. Updates' own version is at the bottom of its Overview.
 - **Plugins** lists the Cockpit plugins from this collection (Storage Console, Cloud Sync, Updates, Media Manager, Scheduled Tasks, Webhooks and Network): the version Cockpit loads for you, and the newest version on GitHub, which is the latest release or the main branch when that is newer. With administrative access, **Install**, **Update** and **Remove** act on one plugin and **Update all** on every plugin, showing the installer's output, and each run's output is kept in **Logs**; they run `install-all.sh` (below), which the installer keeps root-owned at `/usr/local/sbin/cockpit-plugins-update`. The page checks GitHub for newer versions each time it opens, and Update all appears only when there is something to update. Below the plugins, **Cockpit pages** lists every page in Cockpit's menu and where it comes from. **Disable** hides a page from Cockpit for every account without deleting anything, using a Cockpit override file in `/etc/cockpit` (an existing override is kept and restored); **Enable** brings it back. **Remove** deletes a page: pages from an Ubuntu package are removed with apt after showing what apt will remove. Cockpit's own pages (from the cockpit-system, cockpit-ws or cockpit-bridge) are marked **Built-in**: they can be disabled but not removed separately, and Overview and Settings always stay enabled. Listing plugins and checking versions needs no administrative access; listing and removing pages does.
 
+## Apps
+
+The Apps page installs, updates and removes common server apps with one click, each with what it needs and as a systemd service that starts with the server. It is meant for Ubuntu servers and Ubuntu LXC containers on Proxmox VE.
+
+| App | Comes from | Port |
+|---|---|---|
+| Emby Server | Emby's GitHub releases (.deb) | 8096 |
+| qBittorrent (qbittorrent-nox) | Ubuntu's packages | 8080 |
+| Prowlarr | Prowlarr's GitHub releases | 9696 |
+| Sonarr | Sonarr's GitHub releases | 8989 |
+| Radarr | Radarr's GitHub releases | 7878 |
+
+- Downloads from GitHub are checked against the SHA-256 GitHub publishes for the file, and only GitHub addresses are used.
+- Each app runs under its own system account in the `media` group, so the apps can share download and library folders. Give that group access to those folders.
+- Remove stops the service and removes the program. Settings and data in `/var/lib/<app>` (or the package's own folder) are kept, so installing again picks them up.
+- Emby's hardware transcoding needs `/dev/dri`. In an LXC container on Proxmox, pass the GPU through to the container; the page says when it is missing.
+- qBittorrent prints a temporary admin password the first time it starts; it is shown in the job's log.
+- Newest versions are checked at most every 6 hours, or straight away with Check for new versions.
+
 ## Logs
 
 **System → Logs** puts the server's logs on one timeline, newest first: **changes made in Updates and the other plugins (Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager)** (updates, plugins, scheduled tasks, webhooks, firewall, port forwarding and proxies, with who made them and the full log of each), the **system journal**, the **firewall** (connections ufw blocked, allowed or limited, when its logging is on), **sign-ins and sudo** (successful and failed SSH and console sign-ins, sudo commands), **packages** (apt installs, upgrades and removals, from `/var/log/apt/history.log`), and **scheduled task and webhook runs** (how each run ended, and each webhook call). Choose the source, the level (errors; warnings and errors; or everything; changes are always listed), and the time (the last hour up to 30 days), and search the text. Click an entry for its full text and a link to the page it belongs to. **Clear Settings' logs** deletes only Settings' own log files and history.
@@ -38,6 +57,8 @@ Scheduled tasks and failure alerts moved to the **Scheduled Tasks** plugin ([coc
 The firewall, and using Cockpit on the standard web ports (80 and 443), moved to **Network** ([cockpit-network](https://github.com/rzv1dk/cockpit-network)) in 0.6.0, with network status and usage, port forwarding, proxies and Tailscale. Installing Network moves the firewall rules and an existing web ports redirect over unchanged. Old links to Settings' Firewall page point there.
 
 ## Safety and limitations
+
+- On the newest Ubuntu release, the release preflight says so and when the next release is usually out, rather than reporting a blocker.
 
 Routine upgrades use `apt-get upgrade --with-new-pkgs --no-remove`, noninteractive package prompts and configuration-file preservation options. They do not intentionally request a reboot; package scripts may still restart services. Held-back packages can remain, and a package may request a reboot.
 

@@ -41,6 +41,17 @@ const PLUGINS = {plugins: {
     "cockpit-updates": {path: "/home/tester/.local/share/cockpit/cockpit-updates", version: "%s"},
     "disk-usage": {path: "/usr/local/share/cockpit/disk-usage", version: "2.5.3"}}, installAll: true};
 const NOW = Math.floor(Date.now() / 1000);
+const svc = (unit, active) => ({unit, active, state: active ? "active" : "inactive", enabled: active});
+const APPS = {checked: NOW - 600, apps: [
+    {id: "emby", name: "Emby Server", description: "Media server for films, TV, music and photos.", kind: "github-deb", installed: true, version: "4.9.5.0",
+     latest: "4.10.1.0", latestError: "", update: true, port: 8096, path: "/web/index.html", service: svc("emby-server.service", true),
+     source: "https://github.com/MediaBrowser/Emby.Releases", notes: ["No /dev/dri here, so hardware transcoding is off. In Proxmox, pass the GPU through to this LXC."]},
+    {id: "qbittorrent", name: "qBittorrent", description: "BitTorrent client with a web interface.", kind: "apt", installed: false, version: null,
+     latest: "5.1.2-1", latestError: "", update: false, port: 8080, path: "/", service: null, source: "Ubuntu package qbittorrent-nox", notes: []},
+    {id: "sonarr", name: "Sonarr", description: "Finds and organises TV series.", kind: "servarr", installed: true, version: "4.0.15.2941",
+     latest: "4.0.15.2941", latestError: "", update: false, port: 8989, path: "/", service: svc("sonarr.service", true), source: "https://github.com/Sonarr/Sonarr", notes: []},
+    {id: "radarr", name: "Radarr", description: "Finds and organises films.", kind: "servarr", installed: false, version: null,
+     latest: null, latestError: "rate limited", update: false, port: 7878, path: "/", service: null, source: "https://github.com/Radarr/Radarr", notes: []}]};
 const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
 const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Etc/UTC",
     alerts: {enabled: false, url: "", hasToken: false}, tasks: [
@@ -101,6 +112,7 @@ const NOTIFY = {enabled: false, url: "", hasToken: false, version: "1.0.0", last
     limits: {backupDays: 3, diskPercent: 90, certDays: 14}};
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
+    if (argv[0] === "systemd-run") { window.startedJob = argv.slice(-3); return ""; }
     if (argv[0] === "/usr/local/sbin/cockpit-scheduled-tasks-runner" && argv[1] === "tasks") return JSON.stringify(TASKS);
     const runner = argv.indexOf("/usr/local/sbin/cockpit-updates-runner");
     if (runner >= 0) {
@@ -108,6 +120,7 @@ window.stubSpawn = (argv, input) => {
         if (command === "status") return JSON.stringify(STATUS);
         if (command === "restart-window") { window.restartArgs = argv.slice(runner + 2); STATUS.restartWindow = {enabled: argv[runner + 2] === "enable", time: argv[runner + 3] || ""}; return JSON.stringify(STATUS.restartWindow); }
         if (command === "updates") return JSON.stringify(UPDATES);
+        if (command === "apps") { window.appsChecked = window.appsChecked || arg === "check"; return JSON.stringify(APPS); }
         if (command === "release-availability") return JSON.stringify({state: "none", message: "Ubuntu reports no new supported release."});
         if (command === "web-redirect") return JSON.stringify({enabled: false, active: false, configured: false});
         if (command === "pages") return JSON.stringify(PAGES);
@@ -156,7 +169,7 @@ window.stubSpawn = (argv, input) => {
     return "";
 };
 """ % (VERSION, VERSION, VERSION)
-PAGE_TITLES = {"overview": "Overview", "updates": "Package Updates", "release": "Release Upgrade",
+PAGE_TITLES = {"overview": "Overview", "updates": "Package Updates", "apps": "Apps", "release": "Release Upgrade",
                "schedule": "Automatic Updates", "logs": "Logs", "tasks": "Scheduled tasks", "webhooks": "Webhooks", "firewall": "Firewall", "plugins": "Plugins", "settings": "Settings"}
 
 
@@ -288,6 +301,18 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.feedArgs && window.feedArgs[0] === '168'", timeout=10000)
         page.click(".feed-row:has-text('Allow-EmbyServer-8096')")
         page.wait_for_selector(".feed-detail button:text-is('View the full log')", timeout=10000)
+        # Apps: status, versions, an update offered, Open only for running apps, and one click starts the job.
+        page.goto(f"{base}?n=43#/apps")
+        page.wait_for_selector("tr[data-app='emby'] button:text-is('Update to v4.10.1.0')", timeout=10000)
+        assert page.locator("tr[data-app='emby'] a:text-is('Open')").get_attribute("href").endswith(":8096/web/index.html")
+        assert page.locator("tr[data-app='qbittorrent'] a:text-is('Open')").count() == 0 and page.locator("tr[data-app='qbittorrent'] button:text-is('Install')").count() == 1
+        assert page.locator("tr[data-app='sonarr'] button:has-text('Update')").count() == 0 and "Proxmox" in page.locator("tr[data-app='emby']").inner_text()
+        assert "couldn't check" in page.locator("tr[data-app='radarr']").inner_text()
+        page.click("button:text-is('Check for new versions')")
+        page.wait_for_function("window.appsChecked === true", timeout=10000)
+        page.click("tr[data-app='emby'] button:text-is('Update to v4.10.1.0')")
+        page.click(".modal button:text-is('Update')")
+        page.wait_for_function("window.startedJob && window.startedJob.join(' ').endsWith('app-update emby')", timeout=10000)
         # Security updates come first and are marked; a restart window can be set.
         page.goto(f"{base}?n=40#/updates")
         page.wait_for_selector(".banner >> text=1 security update", timeout=10000)

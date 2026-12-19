@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Privileged Cockpit Settings runner. All managed files are confined to its own paths."""
+import contextlib
 import datetime
 import fcntl
 import grp
@@ -30,7 +31,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -621,28 +622,461 @@ def preflight(log):
         errors.append("Held packages are present; review and resolve them before upgrading.")
         log.write("\nHeld packages:\n" + held)
     target = ""
-    if info["id"] == "ubuntu" and shutil.which("do-release-upgrade"):
+    newest = ""  # set when this is already the newest release Ubuntu offers
+    if info["id"] == "ubuntu" and not shutil.which("do-release-upgrade"):
+        errors.append("Ubuntu's release upgrader isn't installed (minimal container images often leave it out). "
+                      "Install the package ubuntu-release-upgrader-core, then run the preflight again.")
+    elif info["id"] == "ubuntu":
         rc, check = capture(["do-release-upgrade", "-c"], 240)
         log.write("\nOfficial Ubuntu release check:\n" + check)
         m = re.search(r"New release ['\"](\d{2}\.\d{2})['\"] available", check)
-        if rc or not m:
-            errors.append("No next supported Ubuntu release was confirmed by the official upgrader.")
-        else:
+        prompt = release_prompt()
+        if m:
             target = m.group(1)
+        elif prompt == "never" or "Prompt is set to never" in check:
+            errors.append("Release upgrades are turned off on this server (Prompt=never in /etc/update-manager/release-upgrades).")
+        elif "No new release found" in check:
+            newest = newest_release_note(info["version"], prompt)
+        else:
+            errors.append("Ubuntu's release upgrader couldn't say which release comes next; see the log for its answer.")
     warnings.append("Backups cannot be verified by this tool. A 5 GiB space check does not guarantee enough space. Third-party repositories may be disabled; packages may be removed and the system may reboot.")
     log.write("\nWarnings:\n" + "\n".join(warnings) + "\n")
     if errors:
         log.write("\nPreflight blockers:\n" + "\n".join(errors) + "\n")
-    result = {"timestamp": time.time(), "os": info, "target": target, "ready": not errors and bool(target),
+    result = {"timestamp": time.time(), "os": info, "target": target, "ready": not errors and bool(target), "newest": newest,
               "freeBytes": free, "warnings": warnings, "errors": errors}
     write_json(STATE / "preflight.json", result)
     return result
+
+# ---------- Apps: common server apps installed, updated and removed with one click ----------
+# Each comes from its publisher: a GitHub release (checked against the SHA-256 GitHub publishes for the file) or the
+# distribution's own packages. Removing an app keeps its settings and data, so installing it again picks them up.
+APPS_STATE = STATE / "apps"
+APPS_CACHE = Path("/var/cache/cockpit-updates/apps")
+APP_ID = re.compile(r"[a-z][a-z0-9-]{1,31}")
+MEDIA_GROUP = "media"  # the apps that share download and library folders are all in it
+MAX_DOWNLOAD = 1024 ** 3
+SYSTEMD = Path("/etc/systemd/system")
+APPS = {
+    "emby": {"name": "Emby Server", "kind": "github-deb", "repo": "MediaBrowser/Emby.Releases",
+             "asset": r"emby-server-deb_(?P<version>[\d.]+)_{deb}\.deb", "package": "emby-server", "service": "emby-server",
+             "user": "emby", "groups": ["video", "render"], "port": 8096, "path": "/web/index.html",
+             "description": "Media server: streams your films, TV shows and music to apps, browsers and TVs."},
+    "qbittorrent": {"name": "qBittorrent", "kind": "apt", "package": "qbittorrent-nox", "service": "qbittorrent-nox@qbittorrent",
+                    "user": "qbittorrent", "port": 8080, "path": "/",
+                    "description": "Torrent client with a web interface (qbittorrent-nox, from Ubuntu's packages)."},
+    "prowlarr": {"name": "Prowlarr", "kind": "servarr", "repo": "Prowlarr/Prowlarr", "folder": "Prowlarr", "binary": "Prowlarr",
+                 "asset": r"Prowlarr\.master\.(?P<version>[\d.]+)\.linux-core-{servarr}\.tar\.gz", "user": "prowlarr",
+                 "port": 9696, "path": "/", "api": "v1", "deps": ["curl", "sqlite3"],
+                 "description": "Indexer manager: one place to set up the search sites Sonarr and Radarr use."},
+    "sonarr": {"name": "Sonarr", "kind": "servarr", "repo": "Sonarr/Sonarr", "folder": "Sonarr", "binary": "Sonarr",
+               "asset": r"Sonarr\.main\.(?P<version>[\d.]+)\.linux-{servarr}\.tar\.gz", "user": "sonarr",
+               "port": 8989, "path": "/", "api": "v3", "deps": ["curl", "sqlite3", "mediainfo"],
+               "description": "TV series: finds new episodes, sends them to the download client and files them."},
+    "radarr": {"name": "Radarr", "kind": "servarr", "repo": "Radarr/Radarr", "folder": "Radarr", "binary": "Radarr",
+               "asset": r"Radarr\.master\.(?P<version>[\d.]+)\.linux-core-{servarr}\.tar\.gz", "user": "radarr",
+               "port": 7878, "path": "/", "api": "v3", "deps": ["curl", "sqlite3", "mediainfo"],
+               "description": "Films: finds the films you want, sends them to the download client and files them."},
+}
+ARCH_NAMES = {"amd64": {"deb": "amd64", "servarr": "x64"}, "arm64": {"deb": "arm64", "servarr": "arm64"},
+              "armhf": {"deb": "armhf", "servarr": "arm"}}
+
+
+def deb_arch():
+    rc, out = capture(["dpkg", "--print-architecture"], 30)
+    arch = out.strip()
+    if rc or arch not in ARCH_NAMES:
+        raise RuntimeError(f"Apps support amd64, arm64 and armhf servers, not {arch or 'this one'}.")
+    return arch
+
+
+def https_get(url, limit=4 * 1024 * 1024, accept="application/json"):
+    if not url.startswith("https://"):
+        raise RuntimeError("Only HTTPS downloads are used.")
+    request = urllib.request.Request(url, headers={"User-Agent": "cockpit-updates", "Accept": accept})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        if not response.geturl().startswith("https://"):
+            raise RuntimeError("A download was redirected away from HTTPS.")
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError("The answer was larger than expected.")
+    return data
+
+
+def latest_release(app, arch):
+    """The newest stable GitHub release with a file for this server: (version, url, sha256 or None)."""
+    release = json.loads(https_get(f"https://api.github.com/repos/{app['repo']}/releases/latest"))
+    pattern = re.compile(app["asset"].format(deb=ARCH_NAMES[arch]["deb"], servarr=ARCH_NAMES[arch]["servarr"]))
+    for asset in release.get("assets") or []:
+        match = pattern.fullmatch(str(asset.get("name", "")))
+        if match and str(asset.get("browser_download_url", "")).startswith("https://github.com/"):
+            digest = str(asset.get("digest") or "")
+            sha = digest[7:].lower() if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) else None
+            return match["version"], asset["browser_download_url"], sha
+    raise RuntimeError(f"{app['name']}'s latest release ({release.get('tag_name', '?')}) has no file for {arch} servers.")
+
+
+def apt_candidate(package):
+    rc, out = capture(["apt-cache", "policy", package], 60)
+    match = re.search(r"(?m)^\s+Candidate:\s+(\S+)", out)
+    return match[1] if not rc and match and match[1] != "(none)" else None
+
+
+def deb_version(package):
+    rc, out = capture(["dpkg-query", "-W", "-f=${Status}\t${Version}", package], 30)
+    status, _, version = out.partition("\t")
+    return version.strip() if not rc and status.endswith(" installed") else None
+
+
+def app_state(app_id):
+    try:
+        data = json.loads((APPS_STATE / f"{app_id}.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def servarr_live_version(app_id, app):
+    """The version a running Prowlarr, Sonarr or Radarr reports (they also update themselves), from its own API."""
+    try:
+        config = (Path("/var/lib") / app_id / "config.xml").read_text()
+        key = re.search(r"<ApiKey>([0-9a-f]{32})</ApiKey>", config)
+        port = re.search(r"<Port>(\d{2,5})</Port>", config)
+        base = re.search(r"<UrlBase>(/?[A-Za-z0-9._/-]*)</UrlBase>", config)
+        if not key:
+            return None
+        url = f"http://127.0.0.1:{port[1] if port else app['port']}{('/' + base[1].strip('/')) if base and base[1].strip('/') else ''}/api/{app['api']}/system/status"
+        request = urllib.request.Request(url, headers={"X-Api-Key": key[1], "User-Agent": "cockpit-updates"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            version = json.loads(response.read(65536)).get("version")
+        return version if isinstance(version, str) and re.fullmatch(r"[\d.]+", version) else None
+    except (OSError, ValueError, AttributeError, urllib.error.URLError):
+        return None
+
+
+def service_state(unit):
+    active = capture(["systemctl", "is-active", unit], 30)[1].strip()
+    enabled = capture(["systemctl", "is-enabled", unit], 30)[1].strip()
+    return {"active": active == "active", "state": active or "unknown", "enabled": enabled == "enabled"}
+
+
+def installed_version(app_id, app):
+    if app["kind"] in ("github-deb", "apt"):
+        return deb_version(app["package"])
+    if not (Path("/opt") / app["folder"] / app["binary"]).is_file():
+        return None
+    return servarr_live_version(app_id, app) or app_state(app_id).get("version") or "unknown"
+
+
+def version_tuple(text):
+    return tuple(int(x) for x in re.findall(r"\d+", text or "")[:6])
+
+
+def apps_info(check=False):
+    """Every app: installed version, the newest one (kept for six hours; check asks again now), and its service."""
+    cache_file = STATE / "apps-latest.json"
+    try:
+        cache = json.loads(cache_file.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    arch = None
+    try:
+        arch = deb_arch()
+    except RuntimeError:
+        pass
+    stale = check or time.time() - float(cache.get("checked") or 0) > 6 * 3600
+    if stale and arch:
+        latest = {}
+        for app_id, app in APPS.items():
+            try:
+                if app["kind"] == "apt":
+                    latest[app_id] = {"version": apt_candidate(app["package"])}
+                else:
+                    latest[app_id] = {"version": latest_release(app, arch)[0]}
+            except (OSError, ValueError, RuntimeError, urllib.error.URLError) as error:
+                latest[app_id] = {"error": str(error)[:200]}
+        cache = {"checked": time.time(), "apps": latest}
+        with contextlib.suppress(OSError):
+            write_json(cache_file, cache)
+    container = capture(["systemd-detect-virt", "--container"], 30)[1].strip()
+    out = []
+    for app_id, app in APPS.items():
+        version = installed_version(app_id, app)
+        newest = (cache.get("apps") or {}).get(app_id) or {}
+        latest_version = newest.get("version")
+        if app["kind"] == "apt":  # apt's candidate differs from what's installed only when there is an upgrade
+            update = bool(version and latest_version and latest_version != version)
+        else:
+            update = bool(version and latest_version and version != "unknown"
+                          and version_tuple(latest_version.split("-")[0]) > version_tuple(version.split("-")[0]))
+        notes = []
+        if app_id == "emby" and not Path("/dev/dri").exists():
+            notes.append("No GPU is visible, so Emby transcodes on the CPU." + (
+                " To use the GPU, pass /dev/dri through to this container in Proxmox." if container == "lxc" else ""))
+        if app_id == "qbittorrent" and version:
+            notes.append("The first sign-in is admin with the temporary password shown in the install log; change it under Tools > Options > Web UI.")
+        out.append({"id": app_id, "name": app["name"], "description": app["description"], "kind": app["kind"],
+                    "installed": bool(version), "version": version, "latest": newest.get("version"), "latestError": newest.get("error"),
+                    "update": update, "port": app["port"], "path": app["path"],
+                    "service": {"unit": app["service"] if "service" in app else f"{app_id}.service", **service_state(app.get("service") or f"{app_id}.service")} if version else None,
+                    "source": f"https://github.com/{app['repo']}" if app.get("repo") else f"Ubuntu package {app['package']}", "notes": notes})
+    return {"apps": out, "checked": cache.get("checked"), "container": container, "arch": arch}
+
+
+def ensure_system_user(name, home, log):
+    """A system account for an app, in the shared media group, with its data folder; nothing changes if it exists."""
+    try:
+        grp.getgrnam(MEDIA_GROUP)
+    except KeyError:
+        execute(["groupadd", "--system", MEDIA_GROUP], log)
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        execute(["useradd", "--system", "--home-dir", str(home), "--shell", "/usr/sbin/nologin", "--gid", MEDIA_GROUP, name], log)
+    home.mkdir(parents=True, exist_ok=True)
+    if not any(home.iterdir()):
+        os.chown(home, pwd.getpwnam(name).pw_uid, grp.getgrnam(MEDIA_GROUP).gr_gid)
+        os.chmod(home, 0o750)
+
+
+def join_groups(user, groups, log):
+    for group in groups:
+        try:
+            members = grp.getgrnam(group).gr_mem
+        except KeyError:
+            continue
+        if user not in members:
+            execute(["usermod", "--append", "--groups", group, user], log)
+
+
+def download(url, sha, log):
+    """Download a release file into the cache, checking it against GitHub's published SHA-256 when there is one."""
+    APPS_CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", url.rsplit("/", 1)[-1])[:200]
+    target = APPS_CACHE / name
+    log.write(f"\nDownloading {url}\n")
+    log.flush()
+    digest = hashlib.sha256()
+    size = 0
+    request = urllib.request.Request(url, headers={"User-Agent": "cockpit-updates"})
+    with urllib.request.urlopen(request, timeout=120) as response, open(target, "wb") as out:
+        if not response.geturl().startswith("https://"):
+            raise RuntimeError("The download was redirected away from HTTPS.")
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_DOWNLOAD:
+                raise RuntimeError("The download is larger than 1 GiB; stopped.")
+            digest.update(chunk)
+            out.write(chunk)
+    got = digest.hexdigest()
+    if sha:
+        if got != sha:
+            target.unlink(missing_ok=True)
+            raise RuntimeError(f"The download's SHA-256 ({got}) doesn't match the one GitHub publishes ({sha}); nothing was installed.")
+        log.write(f"SHA-256 checked against GitHub's: {got}\n")
+    else:
+        log.write(f"GitHub publishes no SHA-256 for this file; it came over HTTPS from GitHub. SHA-256: {got}\n")
+    return target
+
+
+def libicu_package():
+    """The ICU library .NET apps need: its package name carries a version that differs between releases."""
+    rc, out = capture(["apt-cache", "pkgnames", "libicu"], 60)
+    names = sorted((n for n in out.split() if re.fullmatch(r"libicu\d+", n)), key=lambda n: int(n[6:]), reverse=True)
+    return names[0] if names else None
+
+
+SERVARR_UNIT = """[Unit]
+Description={name} (installed by Cockpit Updates)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={user}
+Group={group}
+UMask=0002
+Type=simple
+ExecStart=/opt/{folder}/{binary} -nobrowser -data=/var/lib/{app_id}
+TimeoutStopSec=20
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install_servarr(app_id, app, log):
+    arch = deb_arch()
+    version, url, sha = latest_release(app, arch)
+    deps = list(app.get("deps") or [])
+    icu = libicu_package()
+    if icu:
+        deps.append(icu)
+    execute(APT + ["--assume-yes", "install", "--no-install-recommends", *deps], log)
+    ensure_system_user(app["user"], Path("/var/lib") / app_id, log)
+    archive = download(url, sha, log)
+    staging = Path(tempfile.mkdtemp(prefix=f"{app_id}-", dir="/opt"))
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            names = {m.name.split("/", 1)[0] for m in tar.getmembers()}
+            if names != {app["folder"]}:
+                raise RuntimeError(f"The archive doesn't hold just a {app['folder']} folder.")
+            tar.extractall(staging, filter="data")  # refuses links out of the folder, devices and absolute paths
+        new = staging / app["folder"]
+        if not (new / app["binary"]).is_file():
+            raise RuntimeError(f"The archive has no {app['binary']} program.")
+        uid, gid = pwd.getpwnam(app["user"]).pw_uid, grp.getgrnam(MEDIA_GROUP).gr_gid
+        for path in [new, *new.rglob("*")]:
+            if not path.is_symlink():
+                os.chown(path, uid, gid)
+        unit = f"{app_id}.service"
+        capture(["systemctl", "stop", unit], 120)
+        current, old = Path("/opt") / app["folder"], Path("/opt") / f"{app['folder']}.old"
+        if old.exists():
+            shutil.rmtree(old)
+        if current.exists():
+            current.rename(old)
+        new.rename(current)
+        (SYSTEMD / unit).write_text(SERVARR_UNIT.format(name=app["name"], user=app["user"], group=MEDIA_GROUP, folder=app["folder"],
+                                                        binary=app["binary"], app_id=app_id))
+        execute(["systemctl", "daemon-reload"], log)
+        execute(["systemctl", "enable", "--now", unit], log)
+        if old.exists():
+            shutil.rmtree(old)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        archive.unlink(missing_ok=True)
+    return version
+
+
+def install_emby(app, log):
+    version, url, sha = latest_release(app, deb_arch())
+    deb = download(url, sha, log)
+    try:
+        execute(APT + ["--assume-yes", "install", str(deb)], log)  # apt installs what it depends on
+    finally:
+        deb.unlink(missing_ok=True)
+    join_groups(app["user"], app["groups"], log)
+    ensure_media_member(app["user"], log)
+    execute(["systemctl", "enable", "--now", app["service"]], log)
+    capture(["systemctl", "restart", app["service"]], 120)  # picks up the new groups
+    return version
+
+
+def ensure_media_member(user, log):
+    try:
+        grp.getgrnam(MEDIA_GROUP)
+    except KeyError:
+        execute(["groupadd", "--system", MEDIA_GROUP], log)
+    join_groups(user, [MEDIA_GROUP], log)
+
+
+QBITTORRENT_UNIT = """[Unit]
+Description=qBittorrent (installed by Cockpit Updates)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=%i
+Group={group}
+UMask=0002
+ExecStart=/usr/bin/qbittorrent-nox
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install_qbittorrent(app, log, update=False):
+    if update:
+        execute(APT + ["--assume-yes", "install", "--only-upgrade", app["package"]], log)
+    else:
+        execute(APT + ["--assume-yes", "install", "--no-install-recommends", app["package"]], log)
+    ensure_system_user(app["user"], Path("/var/lib") / app["user"], log)
+    if not Path("/usr/lib/systemd/system/qbittorrent-nox@.service").exists() and not Path("/lib/systemd/system/qbittorrent-nox@.service").exists():
+        (SYSTEMD / "qbittorrent-nox@.service").write_text(QBITTORRENT_UNIT.format(group=MEDIA_GROUP))
+        execute(["systemctl", "daemon-reload"], log)
+    execute(["systemctl", "enable", "--now", app["service"]], log)
+    if update:
+        capture(["systemctl", "restart", app["service"]], 120)
+    time.sleep(5)
+    rc, journal = capture(["journalctl", "--unit", app["service"], "--since", "-10min", "--no-pager", "--output", "cat"], 60, 1024 * 1024)
+    match = re.findall(r"temporary password is provided for this session: (\S+)", journal)
+    if match:
+        log.write(f"\nqBittorrent's web interface: sign in as admin with the temporary password {match[-1]} and set your own under Tools > Options > Web UI.\n")
+    return deb_version(app["package"])
+
+
+def app_job(action, app_id, log):
+    """Install, update or remove one app; called inside job(), which holds the lock and keeps the record."""
+    if not APP_ID.fullmatch(app_id or "") or app_id not in APPS:
+        raise RuntimeError("Unknown app.")
+    app = APPS[app_id]
+    if osinfo()["id"] not in ("debian", "ubuntu"):
+        raise RuntimeError("Apps support Debian and Ubuntu only.")
+    log.write(f"{app['name']}: {action}\n")
+    if action in ("install", "update"):
+        execute(APT + ["-o", "APT::Update::Error-Mode=any", "update"], log)
+        if app["kind"] == "servarr":
+            version = install_servarr(app_id, app, log)
+        elif app["kind"] == "github-deb":
+            version = install_emby(app, log)
+        else:
+            version = install_qbittorrent(app, log, update=action == "update")
+        APPS_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_json(APPS_STATE / f"{app_id}.json", {"version": version, "installed": time.time()})
+        log.write(f"\n{app['name']} {version} is running. Open it on port {app['port']}.\n")
+    elif action == "remove":
+        unit = app.get("service") or f"{app_id}.service"
+        capture(["systemctl", "disable", "--now", unit], 120)
+        if app["kind"] == "servarr":
+            (SYSTEMD / unit).unlink(missing_ok=True)
+            execute(["systemctl", "daemon-reload"], log)
+            shutil.rmtree(Path("/opt") / app["folder"], ignore_errors=True)
+            keep = Path("/var/lib") / app_id
+        else:
+            execute(APT + ["--assume-yes", "remove", app["package"]], log)  # remove, not purge: settings stay
+            keep = Path("/var/lib") / (app["user"] if app["kind"] == "apt" else "emby")
+        (APPS_STATE / f"{app_id}.json").unlink(missing_ok=True)
+        log.write(f"\n{app['name']} was removed. Its settings and data are kept in {keep}; installing it again uses them.\n")
+    else:
+        raise RuntimeError("Unknown app action.")
+
+
+def release_prompt():
+    """Which releases Ubuntu offers this server: normal (every release), lts (long-term ones only) or never."""
+    try:
+        text = Path("/etc/update-manager/release-upgrades").read_text()
+    except OSError:
+        return "normal"
+    m = re.search(r"(?m)^\s*Prompt\s*=\s*(\w+)", text)
+    return m[1].lower() if m else "normal"
+
+
+def newest_release_note(version, prompt):
+    """Why there is nothing to upgrade to yet, and when there will be."""
+    m = re.fullmatch(r"(\d{2})\.(\d{2})", version or "")
+    if not m:
+        return f"Ubuntu {version} is the newest release Ubuntu offers this server."
+    year, month = int(m[1]), int(m[2])
+    if prompt == "lts":
+        lts = year + 2 - year % 2 if not (month == 4 and year % 2 == 0) else year + 2
+        return (f"Ubuntu {version} is the newest release offered: this server is set to long-term releases only (Prompt=lts), "
+                f"so the next one offered is {lts}.04 LTS, usually out in April {2000 + lts} and offered to upgrades a few months later.")
+    following = f"{year}.10" if month == 4 else f"{year + 1}.04"
+    when = f"October 20{year}" if month == 4 else f"April 20{year + 1}"
+    return (f"Ubuntu {version} is the newest release. The next one, {following}, is usually out in {when}; "
+            "run the preflight again then.")
+
 
 def job(action, target=""):
     prune_logs()  # package operations add records too
     now = datetime.datetime.now(datetime.timezone.utc)
     ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
-    record = {"id": ident, "action": action, "started": now.isoformat(), "status": "running", "pid": os.getpid()}
+    record = {"id": ident, "action": action, "started": now.isoformat(), "status": "running", "pid": os.getpid(),
+              **({"target": target} if target else {})}
     try:
         lock = take_lock()
     except RuntimeError as e:
@@ -680,6 +1114,8 @@ def job(action, target=""):
                     execute(APT + ["--simulate", "--with-new-pkgs", "--no-remove", "upgrade"], log)
                 if action == "preflight":
                     preflight(log)
+                if action in ("app-install", "app-update", "app-remove"):
+                    app_job(action[4:], target, log)
                 if action == "release":
                     if not TARGET.fullmatch(target):
                         raise RuntimeError("Invalid target release.")
@@ -1684,6 +2120,10 @@ def main(args):
         job(args[0])
     elif len(args) == 2 and args[0] == "release":
         job("release", args[1])
+    elif args in (["apps"], ["apps", "check"]):
+        print(json.dumps(apps_info(check=len(args) == 2)))
+    elif len(args) == 2 and args[0] in ("app-install", "app-update", "app-remove"):
+        job(args[0], args[1])
     else:
         raise RuntimeError("Invalid operation.")
 
