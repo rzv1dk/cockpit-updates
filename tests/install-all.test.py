@@ -211,6 +211,11 @@ try:
         again = run(base, root, "--user", USER)
         assert again.returncode == 0 and again.calls == [] and again.stdout.count("already up to date") == 7, again.stdout
 
+        # A copy missing a file its page loads (left by an older installer) is installed again, though its version is current.
+        (data / "cockpit-network/index.html").write_text('<link rel="stylesheet" href="cockpit-layout.css">\n<script src="../base1/cockpit.js"></script>\n<script defer src="app.js"></script>\n')
+        repaired = run(base, root, "--user", USER, "--only", "network")
+        assert repaired.returncode == 0 and "incomplete: cockpit-layout.css is missing" in repaired.stdout and "Installed or updated: network" in repaired.stdout, repaired.stdout
+
         # The main branch is newer than the latest release: the newer code is installed.
         publish(base, release="1.0.0", code="1.1.0")
         newer = run(base, root, "--user", USER)

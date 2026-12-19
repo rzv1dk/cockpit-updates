@@ -370,6 +370,15 @@ source_tree() { # repo
 clean_version() { tr -cd '0-9.' | head -c 32; }
 
 # The version a plugin folder holds (the same rules Settings' Plugins page uses).
+# The files a page loads (its own stylesheets and scripts in index.html) that aren't there:
+# a copy left by an older installer can be missing one, so the page draws without styles.
+missing_files() { # folder
+    [ -f "$1/index.html" ] || return 0
+    sed -n 's/.*\(href\|src\)="\([A-Za-z0-9._-]*\.\(css\|js\)\)".*/\2/p' "$1/index.html" | while read -r f; do
+        [ -f "$1/$f" ] || printf '%s\n' "$f"
+    done
+}
+
 folder_version() { # package-id folder
     case "$1" in
         storage-console) sed -n 's/^const STORAGE_CONSOLE_VERSION = "\([0-9.]*\)";$/\1/p' "$2/app.js" 2>/dev/null | head -n 1 | clean_version ;;
@@ -649,6 +658,9 @@ run_all() {
         # The newest of the latest release and the code on the main branch.
         if newer "$code" "$release"; then want=$code use=source; else want=$release use=release; fi
         say "  installed: ${have:-none}${folder:+ ($folder)} · latest release: ${release:-none} · main branch: ${code:-unknown}"
+        gone=""
+        [ -z "$folder" ] || gone=$(missing_files "$folder" | tr '\n' ' ' | sed 's/ *$//')
+        if [ -n "$gone" ]; then say "  incomplete: $gone is missing, so it is installed again"; have=""; fi
         if [ -n "$have" ] && ! newer "$want" "$have"; then
             say "  already up to date"; current="$current $name"
             unshadow "$name" || failed="$failed $name"
