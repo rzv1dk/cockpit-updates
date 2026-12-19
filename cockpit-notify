@@ -617,6 +617,7 @@ def main(args):
 
 
 if __name__ == "__main__":
+    os.umask(0o022)  # the watch units it writes as root are never writable by other accounts
     if os.geteuid() != 0 and str(ROOT) == "/":
         print("cockpit-notify must run as root.", file=sys.stderr)
         sys.exit(1)

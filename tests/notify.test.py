@@ -209,3 +209,15 @@ with tempfile.TemporaryDirectory() as folder:
     except RuntimeError:
         pass
 print("Notifications: settings, private token, takeover of task alerts, per-event sending, and watch (journal failures, failed updates, storage problems, firewall off, overdue backups, disk space, restart needed, expiring certificates, plugin updates, each once) tests passed.")
+
+# Run as a program with a loose umask (0), the watch units it writes as root are not writable by other accounts.
+with tempfile.TemporaryDirectory() as folder:
+    request = json.dumps({"enabled": True, "url": "https://ntfy.example/alerts", "token": "tk_x"})
+    done = subprocess.run([sys.executable, "-I", str(repo / "cockpit-notify"), "save"], input=request, capture_output=True, text=True,
+                          env={"PATH": os.environ["PATH"], "COCKPIT_NOTIFY_ROOT": folder}, preexec_fn=lambda: os.umask(0))
+    assert done.returncode == 0, done.stderr
+    for unit in ("cockpit-notify-watch.service", "cockpit-notify-watch.timer"):
+        mode = (Path(folder) / "etc/systemd/system" / unit).stat().st_mode & 0o777
+        assert mode == 0o644, (unit, oct(mode))
+    assert (Path(folder) / "etc/cockpit-updates/notify.json").stat().st_mode & 0o777 == 0o600
+print("Notifications: units and settings written with a safe umask: tests passed.")
