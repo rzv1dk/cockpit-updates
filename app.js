@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.15.1";
+const VERSION = "0.16.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -424,15 +424,18 @@ async function loadApps(check = false) {
     finally { state.appsBusy = false; render() }
 }
 function appAction(app, action) {
-    const verbs = { install: ["Install", `Install ${app.name}? It is downloaded from ${app.source.startsWith("https://") ? "its publisher's GitHub releases" : "Ubuntu's packages"}, with what it needs, and set up as a service that starts with the server (port ${app.port}).`],
+    const plugin = app.kind === "cockpit-apt";
+    const verbs = { install: ["Install", plugin ? `Install ${app.name} from Ubuntu's package ${app.source.replace("Ubuntu package ", "")}? It is added to Cockpit's menu; reload Cockpit afterwards.`
+            : `Install ${app.name}? It is downloaded from ${app.source.startsWith("https://") ? "its publisher's GitHub releases" : "Ubuntu's packages"}, with what it needs, and set up as a service that starts with the server (port ${app.port}).`],
         update: ["Update", `Update ${app.name} from ${app.version} to ${app.latest}? It restarts; its settings and data are kept.`],
-        remove: ["Remove", `Remove ${app.name}? Its service stops and its program is removed. Its settings and data are kept, so installing it again picks them up.`] };
+        remove: ["Remove", plugin ? `Remove ${app.name} from Cockpit? Its package is removed; your files aren't touched.`
+            : `Remove ${app.name}? Its service stops and its program is removed. Its settings and data are kept, so installing it again picks them up.`] };
     const [label, message] = verbs[action];
     modal(`${label} ${app.name}`, h("p", {}, message), label, () => startJob(`app-${action}`, app.id, `${{ install: "Installing", update: "Updating", remove: "Removing" }[action]} ${app.name}`));
 }
 function appsPage(d) {
     if (!state.apps && !state.appsBusy && !state.appsError) void loadApps();
-    const list = state.apps?.apps || [];
+    const list = (state.apps?.apps || []).filter(a => a.kind !== "cockpit-apt");  // Cockpit plugins are on the Plugins page
     const busy = !!d.running || state.busy || !!state.installRun?.running;
     const openUrl = a => `http://${window.location.hostname}:${a.port}${a.path}`;
     const status = a => !a.installed ? badge("Not installed")
@@ -874,6 +877,28 @@ function cockpitPagesPanel() {
 /* One live-output panel for every job, on every page: plugin installs stream straight in;
    helper jobs (package updates, preflight, release upgrade, apps, scheduled runs) are followed
    through their log while they run. */
+/* Cockpit's own plugins from Ubuntu's packages (Files), installed, updated and removed like the apps. */
+function ubuntuPluginsPanel(busy) {
+    if (state.admin === true && !state.apps && !state.appsBusy && !state.appsError) void loadApps();
+    const list = (state.apps?.apps || []).filter(a => a.kind === "cockpit-apt");
+    const locked = state.admin !== true || busy || !!state.data?.running;
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, "Cockpit plugins from Ubuntu"),
+        state.admin !== true ? h("div", { class: "panel-body" }, h("p", { class: "help" }, "Turn on administrative access to see and install these."))
+            : !list.length ? h("div", { class: "panel-body" }, state.appsError ? banner("bad", state.appsError) : "Loading…")
+            : h("table", { class: "grid apps-table" },
+                h("thead", {}, h("tr", {}, h("th", {}, "Plugin"), h("th", {}, "Installed"), h("th", {}, "Latest"), h("th", {}, ""))),
+                h("tbody", {}, list.map(a => h("tr", { "data-app": a.id },
+                    h("td", {}, h("div", { class: "app-name" }, a.name), h("div", { class: "sub" }, a.description), h("div", { class: "sub" }, a.source)),
+                    h("td", { class: "nowrap" }, a.installed ? `v${a.version}` : badge("Not installed")),
+                    h("td", { class: "nowrap" }, a.latest ? `v${a.latest}` : a.latestError ? h("span", { class: "sub" }, "couldn't check") : "—"),
+                    h("td", { class: "act" },
+                        a.installed && a.page ? h("a", { class: "btn", href: a.page, onclick: e => { e.preventDefault(); cockpit.jump(a.page) } }, "Open") : null,
+                        !a.installed ? button("Install", () => appAction(a, "install"), { kind: "primary", disabled: locked }) : null,
+                        a.update ? button(`Update to v${a.latest}`, () => appAction(a, "update"), { kind: "primary", disabled: locked }) : null,
+                        a.installed ? button("Remove", () => appAction(a, "remove"), { kind: "danger", disabled: locked }) : null))))),
+        h("div", { class: "panel-body" }, h("p", { class: "help" }, "These come from Ubuntu's packages, so Package Updates keeps them up to date too. Reload Cockpit after installing or removing one.")));
+}
 function installRunPanel() {
     const run = state.installRun;
     if (!run) return null;
@@ -926,7 +951,7 @@ async function followJob(title, before = null, known = null) {
         run.output += `\n${e.message}\n`;
     } finally {
         run.running = false;
-        if (state.installRun === run) { await refresh(); if (state.page === "apps") void loadApps(); scrollJobLog() }
+        if (state.installRun === run) { await refresh(); if (["apps", "plugins"].includes(state.page)) void loadApps(); scrollJobLog() }
     }
 }
 /* Start a helper job and show its output here. */
@@ -1061,6 +1086,7 @@ function pluginsPage() {
                     h("thead", {}, h("tr", {}, h("th", {}, "Plugin"), h("th", {}, "Installed"), h("th", {}, "Latest"), h("th", {}, ""))),
                     h("tbody", {}, list.map(row))),
             h("div", { class: "panel-body" }, h("p", { class: "help" }, "Install, Update, Update all and Remove run the installer as an administrator, and every run's output is kept in Logs: it installs each plugin's latest release, or its main branch when that is newer, keeps settings and data, and moves aside older per-account copies that would hide a system-wide install. Remove keeps settings and data too. Release checksums come from the same repository as the release, so they are not independent signatures: only update from repositories you trust."))),
+        ubuntuPluginsPanel(busy),
         cockpitPagesPanel(),
         otherPluginsPanel(),
         state.plugins && !canInstall

@@ -51,7 +51,9 @@ const APPS = {checked: NOW - 600, apps: [
     {id: "sonarr", name: "Sonarr", description: "Finds and organises TV series.", kind: "servarr", installed: true, version: "4.0.15.2941",
      latest: "4.0.15.2941", latestError: "", update: false, port: 8989, path: "/", service: svc("sonarr.service", true), source: "https://github.com/Sonarr/Sonarr", notes: []},
     {id: "radarr", name: "Radarr", description: "Finds and organises films.", kind: "servarr", installed: false, version: null,
-     latest: null, latestError: "rate limited", update: false, port: 7878, path: "/", service: null, source: "https://github.com/Radarr/Radarr", notes: []}]};
+     latest: null, latestError: "rate limited", update: false, port: 7878, path: "/", service: null, source: "https://github.com/Radarr/Radarr", notes: []},
+    {id: "cockpit-files", name: "Files", description: "Cockpit's file manager.", kind: "cockpit-apt", installed: false, version: null,
+     latest: "43-1", latestError: "", update: false, port: null, path: null, page: "/files", service: null, source: "Ubuntu package cockpit-files", notes: []}]};
 const can = (run, pause, edit, del, output) => ({run, pause, edit, delete: del, output});
 const TASKS = {systemd: true, cron: true, accounts: ["root", "tester"], timezone: "Etc/UTC",
     alerts: {enabled: false, url: "", hasToken: false}, tasks: [
@@ -331,6 +333,15 @@ with tempfile.TemporaryDirectory() as folder:
         assert "Completed successfully." in page.locator("#install-log").inner_text()
         shots(page, "apps-job", reload=False)
         page.click(".panel:has-text('Updating Emby Server') button:text-is('Close')")
+        # Cockpit Files is on the Plugins page (not Apps), installed with the same job and output.
+        assert page.locator("tr[data-app='cockpit-files']").count() == 0
+        page.goto(f"{base}?n=45#/plugins")
+        page.wait_for_selector(".panel:has-text('Cockpit plugins from Ubuntu') tr[data-app='cockpit-files'] button:text-is('Install')", timeout=10000)
+        page.click("tr[data-app='cockpit-files'] button:text-is('Install')")
+        page.click(".modal button:text-is('Install')")
+        page.wait_for_function("window.startedJob && window.startedJob.join(' ').endsWith('app-install cockpit-files')", timeout=10000)
+        page.wait_for_selector(".job-panel .badge:has-text('Finished')", timeout=15000)
+        page.click(".job-panel button:text-is('Close')")
         # Package updates use the same panel.
         page.goto(f"{base}?n=44#/updates")
         page.evaluate("window.quickJob = true")  # finished before the page first looks: still found, by its new record

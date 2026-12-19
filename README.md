@@ -25,6 +25,16 @@ Updates (called Settings until 0.8.0, and System before 0.2.7; the repository an
 - Every plugin in this collection shows its installed version on its **Overview**, beside the newest on GitHub (the latest release, or the main branch if it is newer; checked once an hour, or on **Check again**). When a newer one is there, **Update now** updates that plugin with this installer, shows the output, and offers **Reload Cockpit** to load it. Updates' own version is at the bottom of its Overview.
 - **Plugins** lists the Cockpit plugins from this collection (Storage Console, Cloud Sync, Updates, Media Manager, Scheduled Tasks, Webhooks and Network): the version Cockpit loads for you, and the newest version on GitHub, which is the latest release or the main branch when that is newer. With administrative access, **Install**, **Update** and **Remove** act on one plugin and **Update all** on every plugin, showing the installer's output, and each run's output is kept in **Logs**; they run `install-all.sh` (below), which the installer keeps root-owned at `/usr/local/sbin/cockpit-plugins-update`. The page checks GitHub for newer versions each time it opens, and Update all appears only when there is something to update. Below the plugins, **Cockpit pages** lists every page in Cockpit's menu and where it comes from. **Disable** hides a page from Cockpit for every account without deleting anything, using a Cockpit override file in `/etc/cockpit` (an existing override is kept and restored); **Enable** brings it back. **Remove** deletes a page: pages from an Ubuntu package are removed with apt after showing what apt will remove. Cockpit's own pages (from the cockpit-system, cockpit-ws or cockpit-bridge) are marked **Built-in**: they can be disabled but not removed separately, and Overview and Settings always stay enabled. Listing plugins and checking versions needs no administrative access; listing and removing pages does.
 
+## Cockpit plugins from Ubuntu
+
+The Plugins page also installs, updates and removes Cockpit's own plugins that Ubuntu packages, with one click and the job's output on the page:
+
+| Plugin | Package |
+|---|---|
+| Files (cockpit-project's file manager: browse, upload, download, rename, permissions) | `cockpit-files` |
+
+They come from Ubuntu's packages, so Package Updates keeps them up to date too. Reload Cockpit after installing or removing one.
+
 ## Apps
 
 The Apps page installs, updates and removes common server apps with one click, each with what it needs and as a systemd service that starts with the server. It is meant for Ubuntu servers and Ubuntu LXC containers on Proxmox VE.

@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.15.1"
+VERSION = "0.16.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -681,6 +681,9 @@ APPS = {
     "opencode": {"name": "OpenCode", "kind": "github-bin", "repo": "anomalyco/opencode", "folder": "opencode", "binary": "opencode",
                  "asset": r"opencode-linux-{opencode}\.tar\.gz", "user": "opencode", "port": 4096, "path": "/", "deps": ["git", "ripgrep"],
                  "description": "AI coding agent with a web interface: works on code in its projects folder with the AI provider you sign in to."},
+    # Cockpit's own plugins from Ubuntu's packages, shown on the Plugins page.
+    "cockpit-files": {"name": "Files", "kind": "cockpit-apt", "package": "cockpit-files", "page": "/files",
+                      "description": "Cockpit's file manager (cockpit-project): browse, upload, download, rename and set permissions on files."},
 }
 # OpenCode's password: read by systemd as root, never by the app's account or the page.
 OPENCODE_ENV = Path("/etc/cockpit-updates/opencode.env")
@@ -783,7 +786,7 @@ def service_state(unit):
 
 
 def installed_version(app_id, app):
-    if app["kind"] in ("github-deb", "apt"):
+    if app["kind"] in ("github-deb", "apt", "cockpit-apt"):
         return deb_version(app["package"])
     if not (Path("/opt") / app["folder"] / app["binary"]).is_file():
         return None
@@ -813,7 +816,7 @@ def apps_info(check=False):
         latest = {}
         for app_id, app in APPS.items():
             try:
-                if app["kind"] == "apt":
+                if app["kind"] in ("apt", "cockpit-apt"):
                     latest[app_id] = {"version": apt_candidate(app["package"])}
                 else:
                     latest[app_id] = {"version": latest_release(app, arch)[0]}
@@ -828,7 +831,7 @@ def apps_info(check=False):
         version = installed_version(app_id, app)
         newest = (cache.get("apps") or {}).get(app_id) or {}
         latest_version = newest.get("version")
-        if app["kind"] == "apt":  # apt's candidate differs from what's installed only when there is an upgrade
+        if app["kind"] in ("apt", "cockpit-apt"):  # apt's candidate differs from what's installed only when there is an upgrade
             update = bool(version and latest_version and latest_version != version)
         else:
             update = bool(version and latest_version and version != "unknown"
@@ -844,8 +847,9 @@ def apps_info(check=False):
                          "It works on code in /var/lib/opencode/projects; sign in to an AI provider from its settings.")
         out.append({"id": app_id, "name": app["name"], "description": app["description"], "kind": app["kind"],
                     "installed": bool(version), "version": version, "latest": newest.get("version"), "latestError": newest.get("error"),
-                    "update": update, "port": app["port"], "path": app["path"],
-                    "service": {"unit": app["service"] if "service" in app else f"{app_id}.service", **service_state(app.get("service") or f"{app_id}.service")} if version else None,
+                    "update": update, "port": app.get("port"), "path": app.get("path"), "page": app.get("page"),
+                    "service": {"unit": app["service"] if "service" in app else f"{app_id}.service", **service_state(app.get("service") or f"{app_id}.service")}
+                    if version and app["kind"] != "cockpit-apt" else None,
                     "source": f"https://github.com/{app['repo']}" if app.get("repo") else f"Ubuntu package {app['package']}", "notes": notes})
     return {"apps": out, "checked": cache.get("checked"), "container": container, "arch": arch}
 
@@ -1118,11 +1122,19 @@ def app_job(action, app_id, log):
             version = install_emby(app, log)
         elif app["kind"] == "github-bin":
             version = install_opencode(app_id, app, log)
+        elif app["kind"] == "cockpit-apt":
+            execute(APT + ["--assume-yes", "install"] + (["--only-upgrade"] if action == "update" else ["--no-install-recommends"]) + [app["package"]], log)
+            version = deb_version(app["package"]) or "unknown"
         else:
             version = install_qbittorrent(app, log, update=action == "update")
         APPS_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(APPS_STATE / f"{app_id}.json", {"version": version, "installed": time.time()})
-        log.write(f"\n{app['name']} {version} is running. Open it on port {app['port']}.\n")
+        log.write(f"\n{app['name']} {version} is installed. Reload Cockpit in your browser to see it in the menu.\n" if app["kind"] == "cockpit-apt"
+                  else f"\n{app['name']} {version} is running. Open it on port {app['port']}.\n")
+    elif action == "remove" and app["kind"] == "cockpit-apt":
+        execute(APT + ["--assume-yes", "remove", app["package"]], log)
+        (APPS_STATE / f"{app_id}.json").unlink(missing_ok=True)
+        log.write(f"\n{app['name']} was removed. Reload Cockpit in your browser.\n")
     elif action == "remove":
         unit = app.get("service") or f"{app_id}.service"
         capture(["systemctl", "disable", "--now", unit], 120)
