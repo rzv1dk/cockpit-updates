@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.14.3";
+const VERSION = "0.15.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -458,7 +458,7 @@ function appsPage(d) {
                         !a.installed ? button("Install", () => appAction(a, "install"), { kind: "primary", disabled: busy }) : null,
                         a.update ? button(`Update to v${a.latest}`, () => appAction(a, "update"), { kind: "primary", disabled: busy }) : null,
                         a.installed ? button("Remove", () => appAction(a, "remove"), { kind: "danger", disabled: busy }) : null)))))),
-        h("p", { class: "help" }, "Apps come from their publishers: Emby, Prowlarr, Sonarr and Radarr from their GitHub releases (checked against the SHA-256 GitHub publishes), qBittorrent from Ubuntu's packages, which Package Updates keeps up to date. "
+        h("p", { class: "help" }, "Apps come from their publishers: Emby, Prowlarr, Sonarr, Radarr and OpenCode from their GitHub releases (checked against the SHA-256 GitHub publishes), qBittorrent from Ubuntu's packages, which Package Updates keeps up to date. "
             + "Each runs under its own account in the media group, so they can share download and library folders: give that group access to those folders (Storage Console can). Prowlarr, Sonarr and Radarr also update themselves from their own System pages."),
     ];
 }

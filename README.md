@@ -36,12 +36,14 @@ The Apps page installs, updates and removes common server apps with one click, e
 | Prowlarr | Prowlarr's GitHub releases | 9696 |
 | Sonarr | Sonarr's GitHub releases | 8989 |
 | Radarr | Radarr's GitHub releases | 7878 |
+| OpenCode (AI coding agent, web interface) | OpenCode's GitHub releases | 4096 |
 
 - Downloads from GitHub are checked against the SHA-256 GitHub publishes for the file, and only GitHub addresses are used.
 - Each app runs under its own system account in the `media` group, so the apps can share download and library folders. Give that group access to those folders.
 - Remove stops the service and removes the program. Settings and data in `/var/lib/<app>` (or the package's own folder) are kept, so installing again picks them up.
 - Emby's hardware transcoding needs `/dev/dri`. In an LXC container on Proxmox, pass the GPU through to the container; the page says when it is missing.
 - qBittorrent prints a temporary admin password the first time it starts; it is shown in the job's log.
+- OpenCode runs `opencode serve` as its own account, working on code in `/var/lib/opencode/projects`. Its web interface needs a password: the username is `opencode`, and a random password is made at install, shown in the job's output and kept in `/etc/cockpit-updates/opencode.env` (readable by root only). It can edit files and run commands as that account, so give it access only to what it should work on. Sign in to an AI provider from its settings.
 - Newest versions are checked at most every 6 hours, or straight away with Check for new versions.
 
 ## Logs

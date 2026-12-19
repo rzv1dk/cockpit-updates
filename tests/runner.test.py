@@ -427,3 +427,30 @@ print("Apps: release lookup, checksum check, status and versions tests passed.")
 # Preflight: on the newest release there is nothing to upgrade to, which is not a blocker.
 assert "27.04" in m.newest_release_note("26.10", "normal") and "28.04 LTS" in m.newest_release_note("26.10", "lts")
 print("Preflight newest-release note tests passed.")
+
+# OpenCode: the version comes from the release tag; older CPUs get the baseline build; armhf has none.
+import importlib.machinery as _im
+o = _im.SourceFileLoader("cockpit_updates_opencode", str(Path(__file__).resolve().parents[1] / "cockpit-updates-runner")).load_module()
+rel = {"tag_name": "v1.14.2", "assets": [
+    {"name": "opencode-linux-x64.tar.gz", "browser_download_url": "https://github.com/anomalyco/opencode/releases/download/v1.14.2/opencode-linux-x64.tar.gz", "digest": "sha256:" + "ef" * 32},
+    {"name": "opencode-linux-x64-baseline.tar.gz", "browser_download_url": "https://github.com/anomalyco/opencode/releases/download/v1.14.2/opencode-linux-x64-baseline.tar.gz"},
+    {"name": "opencode-linux-x64-musl.tar.gz", "browser_download_url": "https://github.com/a/musl.tar.gz"},
+    {"name": "opencode-linux-arm64.tar.gz", "browser_download_url": "https://github.com/a/arm64.tar.gz"}]}
+o.https_get = lambda url, limit=0, accept="": json.dumps(rel).encode()
+o.cpu_has_avx2 = lambda: True
+assert o.latest_release(o.APPS["opencode"], "amd64") == ("1.14.2", rel["assets"][0]["browser_download_url"], "ef" * 32)
+o.cpu_has_avx2 = lambda: False
+assert o.latest_release(o.APPS["opencode"], "amd64")[1].endswith("x64-baseline.tar.gz")
+assert o.latest_release(o.APPS["opencode"], "arm64")[1] == "https://github.com/a/arm64.tar.gz"
+try:
+    o.latest_release(o.APPS["opencode"], "armhf")
+    raise AssertionError("armhf accepted")
+except RuntimeError as e:
+    assert "no build for armhf" in str(e)
+rel["tag_name"] = "nightly"
+try:
+    o.latest_release(o.APPS["opencode"], "arm64")
+    raise AssertionError("odd tag accepted")
+except RuntimeError as e:
+    assert "unexpected version" in str(e)
+print("Apps: OpenCode release lookup (tag version, baseline build, no armhf) tests passed.")
