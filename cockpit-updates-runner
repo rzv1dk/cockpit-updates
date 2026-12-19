@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -1152,6 +1152,42 @@ def app_job(action, app_id, log):
         raise RuntimeError("Unknown app action.")
 
 
+# --- Other Cockpit plugins installed from packages: shown on the Plugins page with an update when apt has one ---
+COCKPIT_PKG = re.compile(r"cockpit[a-z0-9.+-]{0,60}")
+
+
+def cockpit_packages():
+    """Installed packages that add pages to Cockpit (other than the catalogue's), with apt's newer version if there is one."""
+    rc, out = capture(["dpkg-query", "-W", "-f=${Package}\t${db:Status-Abbrev}\t${Version}\t${binary:Summary}\n", "cockpit*"], 60)
+    managed = {a["package"] for a in APPS.values() if a.get("package")}
+    found = []
+    for line in out.splitlines():
+        name, status, version, summary = (line.split("\t") + ["", "", ""])[:4]
+        if not COCKPIT_PKG.fullmatch(name) or not status.startswith("ii") or name in managed:
+            continue
+        rc, files = capture(["dpkg-query", "-L", name], 60)
+        pages = sorted({m[1] for m in re.finditer(r"^/usr/share/cockpit/([^/\n]+)/manifest\.json$", files, re.M)})
+        if not pages:
+            continue  # cockpit-ws, cockpit-bridge and the like add no pages
+        found.append({"package": name, "summary": summary.strip(), "version": version, "pages": pages})
+    if found:
+        rc, policy = capture(["apt-cache", "policy", *[p["package"] for p in found]], 120)
+        candidates = dict(re.findall(r"(?m)^(\S+):\n(?:\s+.*\n)*?\s+Candidate:\s+(\S+)", policy + "\n"))
+        for p in found:
+            candidate = candidates.get(p["package"])
+            p["latest"] = candidate if candidate and candidate != "(none)" else None
+            p["update"] = bool(p["latest"] and p["latest"] != p["version"])
+    return {"packages": found}
+
+
+def cockpit_package_update(name, log):
+    if not COCKPIT_PKG.fullmatch(name or "") or name not in {p["package"] for p in cockpit_packages()["packages"]}:
+        raise RuntimeError("That isn't an installed Cockpit plugin package.")
+    execute(APT + ["-o", "APT::Update::Error-Mode=any", "update"], log)
+    execute(APT + ["--assume-yes", "install", "--only-upgrade", name], log)
+    log.write(f"\n{name} {deb_version(name) or ''} is installed. Reload Cockpit in your browser.\n")
+
+
 def release_prompt():
     """Which releases Ubuntu offers this server: normal (every release), lts (long-term ones only) or never."""
     try:
@@ -1223,6 +1259,8 @@ def job(action, target=""):
                     preflight(log)
                 if action in ("app-install", "app-update", "app-remove"):
                     app_job(action[4:], target, log)
+                if action == "package-update":
+                    cockpit_package_update(target, log)
                 if action == "release":
                     if not TARGET.fullmatch(target):
                         raise RuntimeError("Invalid target release.")
@@ -2229,8 +2267,10 @@ def main(args):
         job("release", args[1])
     elif args in (["apps"], ["apps", "check"]):
         print(json.dumps(apps_info(check=len(args) == 2)))
-    elif len(args) == 2 and args[0] in ("app-install", "app-update", "app-remove"):
+    elif len(args) == 2 and args[0] in ("app-install", "app-update", "app-remove", "package-update"):
         job(args[0], args[1])
+    elif args == ["cockpit-packages"]:
+        print(json.dumps(cockpit_packages()))
     else:
         raise RuntimeError("Invalid operation.")
 

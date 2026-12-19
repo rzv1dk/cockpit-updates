@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.16.0";
+const VERSION = "0.16.1";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -334,7 +334,7 @@ function updateScheduleSummary(d) {
 }
 const ACTION_NAMES = { update: "Refresh package lists", upgrade: "Install updates", preview: "Preview updates", scheduled: "Scheduled updates",
     preflight: "Release preflight", release: "Release upgrade", restart: "Restart to finish updates", "restart-window": "Restart window changed",
-    "app-install": "Install app", "app-update": "Update app", "app-remove": "Remove app" };
+    "app-install": "Install app", "app-update": "Update app", "app-remove": "Remove app", "package-update": "Update Cockpit plugin" };
 function overview(d) {
     const p = state.packages, r = state.releaseAvailable, n = state.notify;
     if (!n && !state.notifyBusy && !state.notifyError) { state.notifyBusy = true; void loadNotify().finally(() => { state.notifyBusy = false }) }
@@ -877,27 +877,40 @@ function cockpitPagesPanel() {
 /* One live-output panel for every job, on every page: plugin installs stream straight in;
    helper jobs (package updates, preflight, release upgrade, apps, scheduled runs) are followed
    through their log while they run. */
-/* Cockpit's own plugins from Ubuntu's packages (Files), installed, updated and removed like the apps. */
-function ubuntuPluginsPanel(busy) {
-    if (state.admin === true && !state.apps && !state.appsBusy && !state.appsError) void loadApps();
-    const list = (state.apps?.apps || []).filter(a => a.kind === "cockpit-apt");
-    const locked = state.admin !== true || busy || !!state.data?.running;
-    return h("div", { class: "panel" },
-        h("div", { class: "panel-title" }, "Cockpit plugins from Ubuntu"),
-        state.admin !== true ? h("div", { class: "panel-body" }, h("p", { class: "help" }, "Turn on administrative access to see and install these."))
-            : !list.length ? h("div", { class: "panel-body" }, state.appsError ? banner("bad", state.appsError) : "Loading…")
-            : h("table", { class: "grid apps-table" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Plugin"), h("th", {}, "Installed"), h("th", {}, "Latest"), h("th", {}, ""))),
-                h("tbody", {}, list.map(a => h("tr", { "data-app": a.id },
-                    h("td", {}, h("div", { class: "app-name" }, a.name), h("div", { class: "sub" }, a.description), h("div", { class: "sub" }, a.source)),
-                    h("td", { class: "nowrap" }, a.installed ? `v${a.version}` : badge("Not installed")),
-                    h("td", { class: "nowrap" }, a.latest ? `v${a.latest}` : a.latestError ? h("span", { class: "sub" }, "couldn't check") : "—"),
-                    h("td", { class: "act" },
-                        a.installed && a.page ? h("a", { class: "btn", href: a.page, onclick: e => { e.preventDefault(); cockpit.jump(a.page) } }, "Open") : null,
-                        !a.installed ? button("Install", () => appAction(a, "install"), { kind: "primary", disabled: locked }) : null,
-                        a.update ? button(`Update to v${a.latest}`, () => appAction(a, "update"), { kind: "primary", disabled: locked }) : null,
-                        a.installed ? button("Remove", () => appAction(a, "remove"), { kind: "danger", disabled: locked }) : null))))),
-        h("div", { class: "panel-body" }, h("p", { class: "help" }, "These come from Ubuntu's packages, so Package Updates keeps them up to date too. Reload Cockpit after installing or removing one.")));
+/* Rows of the Installed plugins table beyond this collection: Cockpit's Files (from Ubuntu, with Install), and
+   any other Cockpit plugin installed from a package, with Update when apt has a newer version. */
+async function loadCockpitPackages() {
+    if (state.cockpitPkgsBusy) return;
+    state.cockpitPkgsBusy = true;
+    try { state.cockpitPkgs = (await SYS.cockpitPackages()).packages; state.cockpitPkgsError = "" }
+    catch (e) { state.cockpitPkgsError = e.message }
+    finally { state.cockpitPkgsBusy = false; render() }
+}
+function extraPluginRows(busy) {
+    if (state.admin !== true) return [];
+    if (!state.apps && !state.appsBusy && !state.appsError) void loadApps();
+    if (!state.cockpitPkgs && !state.cockpitPkgsBusy && !state.cockpitPkgsError) void loadCockpitPackages();
+    const locked = busy || !!state.data?.running;
+    const ubuntu = () => h("div", { class: "sub" }, "Ubuntu package");
+    const files = (state.apps?.apps || []).filter(a => a.kind === "cockpit-apt").map(a => h("tr", { "data-app": a.id },
+        h("td", {}, h("div", { class: "name" }, a.name), h("div", { class: "sub mono" }, a.source.replace("Ubuntu package ", ""))),
+        h("td", {}, a.installed ? badge(a.version) : h("span", { class: "sub" }, "Not installed")),
+        h("td", {}, !a.latest ? h("span", { class: "sub" }, a.latestError ? "Check failed" : "—")
+            : !a.installed ? h("span", {}, a.latest) : a.update ? badge(`Update available: ${a.latest}`, "warn") : badge(`Up to date (${a.latest})`, "ok"), ubuntu()),
+        h("td", { class: "act" }, h("div", { class: "row-actions" },
+            a.installed && a.page ? h("a", { class: "btn", href: a.page, onclick: e => { e.preventDefault(); cockpit.jump(a.page) } }, "Open") : null,
+            !a.installed ? button("Install", () => appAction(a, "install"), { kind: "primary", disabled: locked }) : null,
+            a.update ? button("Update", () => appAction(a, "update"), { kind: "primary", disabled: locked }) : null,
+            a.installed ? button("Remove", () => appAction(a, "remove"), { kind: "danger", disabled: locked }) : null))));
+    const others = (state.cockpitPkgs || []).map(p => h("tr", { "data-package": p.package },
+        h("td", {}, h("div", { class: "name" }, p.summary || p.package), h("div", { class: "sub mono" }, p.package)),
+        h("td", {}, badge(p.version)),
+        h("td", {}, !p.latest ? h("span", { class: "sub" }, "—") : p.update ? badge(`Update available: ${p.latest}`, "warn") : badge(`Up to date (${p.latest})`, "ok"), ubuntu()),
+        h("td", { class: "act" }, h("div", { class: "row-actions" },
+            p.pages[0] ? h("a", { class: "btn", href: `/${p.pages[0]}`, onclick: e => { e.preventDefault(); cockpit.jump(`/${p.pages[0]}`) } }, "Open") : null,
+            p.update ? button("Update", () => modal(`Update ${p.package}`, h("p", {}, `Update ${p.package} from ${p.version} to ${p.latest} with apt? Reload Cockpit afterwards.`), "Update",
+                () => startJob("package-update", p.package, `Updating ${p.package}`)), { kind: "primary", disabled: locked }) : null))));
+    return [...files, ...others];
 }
 function installRunPanel() {
     const run = state.installRun;
@@ -951,7 +964,7 @@ async function followJob(title, before = null, known = null) {
         run.output += `\n${e.message}\n`;
     } finally {
         run.running = false;
-        if (state.installRun === run) { await refresh(); if (["apps", "plugins"].includes(state.page)) void loadApps(); scrollJobLog() }
+        if (state.installRun === run) { await refresh(); if (["apps", "plugins"].includes(state.page)) { void loadApps(); if (state.page === "plugins") void loadCockpitPackages() } scrollJobLog() }
     }
 }
 /* Start a helper job and show its output here. */
@@ -1052,6 +1065,7 @@ function pluginsPage() {
         let action = null;
         if (canInstall) {
             const controls = [];
+            if (p.installed && p.open) controls.push(h("a", { class: "btn", href: p.open, onclick: jump(p.open) }, "Open"));
             if (!p.installed || cmp === -1)
                 controls.push(button(p.installed ? "Update" : "Install", () => runInstallAll(p.installer, p.installed ? "Update" : "Install"),
                     { kind: "primary", disabled: state.admin !== true || busy }));
@@ -1073,7 +1087,7 @@ function pluginsPage() {
         const latest = state.pluginLatest[p.id];
         return p.installed && p.version && latest?.tag && SYS.compareVersions(p.version.replace(/-local$/, ""), latest.tag) < 0;
     }).length;
-    return [title("Plugins", "Cockpit plugins from this collection: installed versions, and the newest version on GitHub."),
+    return [title("Plugins", "Cockpit plugins: this collection's from GitHub, Cockpit's Files, and any other plugin installed from a package, with their newest versions."),
         state.pluginsError ? banner("bad", `Could not list installed plugins: ${state.pluginsError}`) : null,
         installRunPanel(),
         h("div", { class: "panel" },
@@ -1084,9 +1098,9 @@ function pluginsPage() {
             !state.plugins && !state.pluginsError ? h("div", { class: "panel-body" }, "Loading…")
                 : h("table", { class: "grid" },
                     h("thead", {}, h("tr", {}, h("th", {}, "Plugin"), h("th", {}, "Installed"), h("th", {}, "Latest"), h("th", {}, ""))),
-                    h("tbody", {}, list.map(row))),
-            h("div", { class: "panel-body" }, h("p", { class: "help" }, "Install, Update, Update all and Remove run the installer as an administrator, and every run's output is kept in Logs: it installs each plugin's latest release, or its main branch when that is newer, keeps settings and data, and moves aside older per-account copies that would hide a system-wide install. Remove keeps settings and data too. Release checksums come from the same repository as the release, so they are not independent signatures: only update from repositories you trust."))),
-        ubuntuPluginsPanel(busy),
+                    h("tbody", {}, list.map(row), extraPluginRows(busy))),
+            h("div", { class: "panel-body" }, h("p", { class: "help" }, "Plugins from Ubuntu packages (Files, and any other Cockpit plugin found installed) are installed and updated with apt, and Package Updates keeps them up to date too; reload Cockpit afterwards. "
+                + "Install, Update, Update all and Remove run the installer as an administrator, and every run's output is kept in Logs: it installs each plugin's latest release, or its main branch when that is newer, keeps settings and data, and moves aside older per-account copies that would hide a system-wide install. Remove keeps settings and data too. Release checksums come from the same repository as the release, so they are not independent signatures: only update from repositories you trust."))),
         cockpitPagesPanel(),
         otherPluginsPanel(),
         state.plugins && !canInstall

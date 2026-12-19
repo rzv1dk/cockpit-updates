@@ -117,7 +117,8 @@ window.stubSpawn = (argv, input) => {
     if (argv[0] === "systemd-run") {
         window.startedJob = argv.slice(-3);
         const [action, target] = argv.slice(argv.indexOf("/usr/local/sbin/cockpit-updates-runner") + 1);
-        STATUS.running = {id: "20261219T060000Z-cccccccc", action, ...(target ? {target} : {}), started: "2026-12-19T06:00:00+00:00", status: "running"};
+        window.jobNumber = (window.jobNumber || 0) + 1;
+        STATUS.running = {id: `20261219T06000${window.jobNumber %% 10}Z-cccccccc`, action, ...(target ? {target} : {}), started: "2026-12-19T06:00:00+00:00", status: "running"};
         window.jobPolls = 0;
         return "";
     }
@@ -134,12 +135,15 @@ window.stubSpawn = (argv, input) => {
         }
         if (command === "restart-window") { window.restartArgs = argv.slice(runner + 2); STATUS.restartWindow = {enabled: argv[runner + 2] === "enable", time: argv[runner + 3] || ""}; return JSON.stringify(STATUS.restartWindow); }
         if (command === "updates") return JSON.stringify(UPDATES);
+        if (command === "cockpit-packages") return JSON.stringify({packages: [
+            {package: "cockpit-podman", summary: "Cockpit component for Podman containers", version: "99-1", pages: ["podman"], latest: "100-1", update: true},
+            {package: "cockpit-system", summary: "Cockpit admin interface for a system", version: "350-1", pages: ["shell", "systemd", "users"], latest: "350-1", update: false}]});
         if (command === "apps") { window.appsChecked = window.appsChecked || arg === "check"; return JSON.stringify(APPS); }
         if (command === "release-availability") return JSON.stringify({state: "none", message: "Ubuntu reports no new supported release."});
         if (command === "web-redirect") return JSON.stringify({enabled: false, active: false, configured: false});
         if (command === "pages") return JSON.stringify(PAGES);
         if (command === "list-extracts") return "[]";
-        if (command === "log") return arg === "20261219T060000Z-cccccccc" ? `Downloading the release\nChecked against GitHub's SHA-256\n${STATUS.running ? "" : "Completed successfully.\n"}` : "Example log line\n";
+        if (command === "log") return /^20261219T06000\dZ-cccccccc$/.test(arg) ? `Downloading the release\nChecked against GitHub's SHA-256\n${STATUS.running ? "" : "Completed successfully.\n"}` : "Example log line\n";
         if (command === "tasks") return JSON.stringify(TASKS);
         if (command === "task-preview") {
             const request = JSON.parse(input || "{}");
@@ -336,10 +340,20 @@ with tempfile.TemporaryDirectory() as folder:
         # Cockpit Files is on the Plugins page (not Apps), installed with the same job and output.
         assert page.locator("tr[data-app='cockpit-files']").count() == 0
         page.goto(f"{base}?n=45#/plugins")
-        page.wait_for_selector(".panel:has-text('Cockpit plugins from Ubuntu') tr[data-app='cockpit-files'] button:text-is('Install')", timeout=10000)
+        page.wait_for_selector(".panel:has-text('Installed plugins') tr[data-app='cockpit-files'] button:text-is('Install')", timeout=10000)
+        assert page.locator(".panel-title:has-text('Cockpit plugins from Ubuntu')").count() == 0, "one table, not a section of its own"
+        # Other Cockpit plugins installed from packages: an update when apt has one, nothing to do otherwise.
+        assert page.locator("tr[data-package='cockpit-podman'] button:text-is('Update')").count() == 1
+        assert page.locator("tr[data-package='cockpit-system'] button:text-is('Update')").count() == 0
+        assert "Up to date (350-1)" in page.locator("tr[data-package='cockpit-system']").inner_text()
         page.click("tr[data-app='cockpit-files'] button:text-is('Install')")
         page.click(".modal button:text-is('Install')")
         page.wait_for_function("window.startedJob && window.startedJob.join(' ').endsWith('app-install cockpit-files')", timeout=10000)
+        page.wait_for_selector(".job-panel .badge:has-text('Finished')", timeout=15000)
+        page.click(".job-panel button:text-is('Close')")
+        page.click("tr[data-package='cockpit-podman'] button:text-is('Update')")
+        page.click(".modal button:text-is('Update')")
+        page.wait_for_function("window.startedJob && window.startedJob.join(' ').endsWith('package-update cockpit-podman')", timeout=10000)
         page.wait_for_selector(".job-panel .badge:has-text('Finished')", timeout=15000)
         page.click(".job-panel button:text-is('Close')")
         # Package updates use the same panel.
