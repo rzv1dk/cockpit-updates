@@ -57,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-updates/main/install
 
 Run the same command again whenever you want to update. For each plugin it compares what Cockpit actually loads for your account with the latest release and with the code on the main branch, and installs whichever is newest; anything already current is left alone and nothing is downgraded. Release downloads are checked against the SHA-256 checksum published with them; code from the main branch has no release checksum, and is used only when it is newer than the latest release or no release has installable files. A failed checksum never falls back to the code, and a plugin that fails doesn't stop the others.
 
-Media Manager and Storage Console are installed for the whole system (Storage Console as a `.deb` where apt is used). Cockpit prefers plugins in your own `~/.local/share/cockpit`, so an older copy there would hide the new version; the command moves such copies to `NAME-backups` beside them. Cloud Sync and Settings are installed for your account, keeping the previous three copies in `~/.local/share/cockpit/NAME-backups`. Settings, jobs, media and logs are never touched. At the end it lists the version and folder Cockpit now loads for each plugin. Each run's output is also kept in `/var/log/cockpit-updates`, readable only by root, so it appears in Settings' **Logs** beside package updates, where it can be viewed and cleared.
+Media Manager and Storage Console are installed for the whole system (Storage Console as a `.deb` where apt is used). Cockpit prefers plugins in your own `~/.local/share/cockpit`, so an older copy there would hide the new version; the command moves such copies to `NAME-backups` beside them. Cloud Sync and Updates are installed for your account, keeping the previous three copies in `~/.local/share/cockpit/NAME-backups`. Settings, jobs, media and logs are never touched. At the end it lists the version and folder Cockpit now loads for each plugin. Each run's output is also kept in `/var/log/cockpit-updates`, readable only by root, so it appears in Updates' **Logs** beside package updates, where it can be viewed and cleared.
 
 Options go after `--user yourname`: `--only media-manager,cloud-sync` or `--skip storage-console` to choose plugins, and `--no-deps` to skip installing packages with apt. `--remove media-manager` (or a comma-separated list) removes plugins instead, deleting their program files: Media Manager and Storage Console first with their own uninstallers. Settings, jobs, schedules, media and logs are kept. After installing, open Cloud Sync once with administrative access so it can install its job runner.
 
@@ -75,7 +75,7 @@ The helper and interface do not perform upgrades or enable a schedule merely by 
 
 The page performs a read-only APT simulation and an official network release-availability check when opened, then periodically refreshes those checks. These checks do not install packages or perform a distribution upgrade. The preflight separately refreshes APT indexes when explicitly requested.
 
-If the interface and helper versions ever differ, a warning blocks package actions until Settings is updated again from Plugins. The installer keeps the previous three interface copies in `~/.local/share/cockpit/cockpit-updates-backups`.
+If the interface and helper versions ever differ, a warning blocks package actions until Updates is updated again from Plugins. The installer keeps the previous three interface copies in `~/.local/share/cockpit/cockpit-updates-backups`.
 
 ## Tests
 
