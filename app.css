@@ -14,3 +14,4 @@ table.grid.apps-table td { vertical-align: top; }
 .apps-table .app-name { font-weight: 600; }
 .apps-table .app-note { margin-top: 4px; color: var(--warn, #b26b00); }
 .apps-table td.act > * + * { margin-left: 6px; }
+.job-panel { margin-bottom: 16px; }

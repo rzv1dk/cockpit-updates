@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.14.0";
+const VERSION = "0.14.1";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -101,6 +101,7 @@ async function refresh() {
     if (state.admin !== true) { render(); return }
     try {
         state.data = await SYS.status(); state.error = "";
+        if (state.data.running && !state.installRun && state.data.version === VERSION) void followJob(jobTitle(state.data.running), 0, state.data.running);
         if (state.page === "settings" && !state.notify && !state.notifyBusy) void loadNotify();
         const marker = (state.data.history || []).find(r => ["update", "upgrade", "scheduled", "preflight", "release"].includes(r.action));
         const signature = marker ? `${marker.id}:${marker.status}` : "";
@@ -129,29 +130,19 @@ async function checkRelease() {
     catch (e) { state.releaseAvailable = null; state.releaseError = e.message }
     finally { state.releaseChecked = Date.now(); state.releaseBusy = false; render() }
 }
-async function action(fn, message) {
-    state.busy = true; render();
-    try { await fn(); if (message) toast(message) }
-    catch (e) { toast(e.message, true) }
-    finally {
-        state.busy = false;
-        await refresh();
-        setTimeout(refresh, 1500);
-    }
-}
 function confirmStart(kind) {
     const update = kind === "update";
     const message = update
         ? "Refresh package indexes with apt-get update? This downloads repository metadata but does not install package upgrades."
         : "Install available package updates with apt-get upgrade? New dependencies may be installed, package removals are blocked, and existing configuration files are kept where possible. Package scripts can restart services. This action does not itself request a reboot.";
     modal(update ? "Refresh package lists" : "Install package updates", h("p", {}, message), update ? "Refresh" : "Install updates",
-        () => action(() => SYS.start(kind), update ? "Package list refresh started." : "Package upgrade started."));
+        () => startJob(kind));
 }
 function preflightStart() {
     modal("Release upgrade preflight", [
         h("p", {}, "Check package and dpkg state, root free space, held packages and the next release offered by Ubuntu. This does not perform the release upgrade."),
         h("p", {}, "The check refreshes APT package indexes, contacts Ubuntu and can take several minutes. It cannot verify your backup."),
-    ], "Run preflight", () => action(() => SYS.start("preflight"), "Preflight started; see Logs for details."));
+    ], "Run preflight", () => startJob("preflight"));
 }
 function releaseStart(data) {
     const target = data.preflight.target;
@@ -167,9 +158,10 @@ function releaseStart(data) {
     ];
     modal("Confirm Ubuntu release upgrade", content, "Start release upgrade", async () => {
         if (!form.backup || !form.consequences || form.typed !== target) throw new Error("Confirm both warnings and type the target release exactly.");
+        const since = Date.now();
         await SYS.start("release", target);
-        toast("Release upgrade started. Monitor the log and keep console access available.");
-        await refresh(); setTimeout(refresh, 1500);
+        toast("Release upgrade started. Keep console access available.");
+        void followJob(`Release upgrade to Ubuntu ${target}`, since);
     });
 }
 function showLog(entry) {
@@ -254,7 +246,7 @@ function warnings(d) {
         d?.legacyPatchTimer === "active" ? banner("warn", `${d.otherPatcherName || "Another patch job"} is active. It is separate from this plugin and may reboot this server. Enabling another schedule can duplicate updates.`) : null,
         d?.rebootRequired ? banner("warn", "A package has requested a restart. ", d.restartWindow?.enabled
             ? `The server restarts in the restart window, at ${d.restartWindow.time}.` : "Restart the server, or turn on Restart when needed in Automatic Updates.") : null,
-        d?.running ? banner("info", `Operation running: ${d.running.action}. Open Logs to review its output.`) : null,
+        d?.running && !state.installRun ? banner("info", `Running: ${jobTitle(d.running)}.`) : null,
         d?.history?.some(r => r.status === "interrupted") ? banner("bad", "A previous operation was interrupted. Inspect its log and package state before retrying.") : null,
     ];
 }
@@ -398,7 +390,7 @@ function updates(d) {
         osSupported ? null : banner("bad", "Package operations are available only on Debian and Ubuntu."),
         panel("APT operations", h("div", { class: "row" },
             button("Refresh package lists", () => confirmStart("update"), { disabled: !supported || state.busy || state.packagesBusy || state.releaseBusy || !!d.running }),
-            button("Preview available updates", () => action(() => SYS.start("preview"), "Update preview started; see Logs."), { disabled: !supported || state.busy || state.packagesBusy || state.releaseBusy || !!d.running }),
+            button("Preview available updates", () => startJob("preview"), { disabled: !supported || state.busy || state.packagesBusy || state.releaseBusy || !!d.running }),
             button("Install available updates", () => confirmStart("upgrade"), { kind: "primary", disabled: !supported || state.busy || state.packagesBusy || state.releaseBusy || !!d.running })),
             h("p", { class: "help" }, "Refresh package lists before installing updates. Logs include command output and failures. Package upgrades may restart services; held-back packages can remain.")),
         packageSummary(true)];
@@ -436,26 +428,18 @@ function appAction(app, action) {
         update: ["Update", `Update ${app.name} from ${app.version} to ${app.latest}? It restarts; its settings and data are kept.`],
         remove: ["Remove", `Remove ${app.name}? Its service stops and its program is removed. Its settings and data are kept, so installing it again picks them up.`] };
     const [label, message] = verbs[action];
-    modal(`${label} ${app.name}`, h("p", {}, message), label, async () => {
-        try {
-            await SYS.start(`app-${action}`, app.id);
-            toast(`${label} ${app.name} started; its progress is under Logs.`);
-            await refresh();
-            setTimeout(() => { void refresh(); void loadApps() }, 4000);
-        } catch (e) { toast(e.message, true) }
-    });
+    modal(`${label} ${app.name}`, h("p", {}, message), label, () => startJob(`app-${action}`, app.id, `${{ install: "Installing", update: "Updating", remove: "Removing" }[action]} ${app.name}`));
 }
 function appsPage(d) {
     if (!state.apps && !state.appsBusy && !state.appsError) void loadApps();
     const list = state.apps?.apps || [];
-    const busy = !!d.running || state.busy;
+    const busy = !!d.running || state.busy || !!state.installRun?.running;
     const openUrl = a => `http://${window.location.hostname}:${a.port}${a.path}`;
     const status = a => !a.installed ? badge("Not installed")
         : a.update ? badge(`Update: v${a.latest}`, "warn")
         : a.service && !a.service.active ? badge(a.service.state === "failed" ? "Failed" : "Stopped", "bad") : badge("Running", "ok");
     const checked = state.apps?.checked ? new Date(state.apps.checked * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
     return [title("Apps", "Install, update and remove common server apps with one click: each with what it needs, as a service that starts with the server."), warnings(d),
-        d.running ? banner("info", `${ACTION_NAMES[d.running.action] || d.running.action}${d.running.target ? `: ${d.running.target}` : ""} is running. Its progress is under Logs.`) : null,
         state.appsError ? banner("bad", state.appsError) : null,
         panel("Apps",
             h("div", { class: "toolbar" },
@@ -887,17 +871,70 @@ function cockpitPagesPanel() {
             "Disable hides a page from Cockpit for every account without deleting anything; Enable brings it back. Remove deletes it: pages from an Ubuntu package are removed with apt after showing what it will remove. Built-in pages can be disabled but not removed, and Overview and Updates always stay enabled.")));
 }
 
+/* One live-output panel for every job, on every page: plugin installs stream straight in;
+   helper jobs (package updates, preflight, release upgrade, apps, scheduled runs) are followed
+   through their log while they run. */
 function installRunPanel() {
     const run = state.installRun;
     if (!run) return null;
-    const result = run.running ? badge("Running…") : run.ok ? badge("Finished: reload Cockpit to load the new versions", "ok")
+    const result = run.running ? badge("Running…") : run.ok ? badge(run.doneText || "Finished: reload Cockpit to load the new versions", "ok")
         : badge("Finished with errors: see the output", "bad");
-    return h("div", { class: "panel" },
+    return h("div", { class: "panel job-panel" },
         h("div", { class: "panel-title" }, run.title, h("span", { class: "spacer" }), result,
             run.running ? null : h("a", { href: "#/logs", title: "Every run is kept in Logs",
                 onclick: e => { e.preventDefault(); state.installRun = null; cockpit.location.go(["logs"]) } }, "Logs"),
             run.running ? null : button("Close", () => { state.installRun = null; render() })),
         h("pre", { class: "install-log", id: "install-log" }, run.output || "Starting…"));
+}
+function scrollJobLog() {
+    const log = document.getElementById?.("install-log");
+    if (log && log.scrollHeight - log.scrollTop - log.clientHeight < 80) log.scrollTop = log.scrollHeight;
+}
+const jobTitle = r => `${ACTION_NAMES[r.action] || r.action}${r.target ? `: ${r.target}` : ""}`;
+/* Follow a helper job: wait for it to appear (it starts a moment after systemd-run returns),
+   then show its log until it finishes, and its result. */
+async function followJob(title, since = 0, known = null) {
+    if (state.installRun?.running) return;
+    const run = state.installRun = { title, output: "", running: true, ok: null, doneText: "Finished", job: known?.id || null };
+    render();
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const started = Date.now();
+    try {
+        while (state.installRun === run) {
+            const d = await SYS.status();
+            state.data = d;
+            if (!run.job) {
+                const fresh = d.running || (d.history || []).find(r => r.started * 1000 >= since - 2000);
+                if (fresh) run.job = fresh.id;
+                else if (Date.now() - started > 30000) throw new Error("The job didn't start. Its record, if any, is under Logs.");
+            }
+            if (run.job) {
+                try { run.output = await SYS.log(run.job) } catch { /* not written yet */ }
+                if (d.running?.id !== run.job) {
+                    const done = (d.history || []).find(r => r.id === run.job);
+                    run.ok = !done || done.status === "ok";
+                    break;
+                }
+            }
+            render(); scrollJobLog();
+            await sleep(1500);
+        }
+    } catch (e) {
+        run.ok = false;
+        run.output += `\n${e.message}\n`;
+    } finally {
+        run.running = false;
+        if (state.installRun === run) { await refresh(); if (state.page === "apps") void loadApps(); scrollJobLog() }
+    }
+}
+/* Start a helper job and show its output here. */
+async function startJob(action, target, title) {
+    const since = Date.now();
+    state.busy = true; render();
+    try { await SYS.start(action, target) }
+    catch (e) { toast(e.message, true); return }
+    finally { state.busy = false }
+    void followJob(title || jobTitle({ action, target }), since);
 }
 /* Other GitHub plugins: repositories the viewer chooses to watch. Saved in this browser
    under the same key as the Media Manager Plugins page, so both show the same list. */
@@ -1041,7 +1078,10 @@ function render() {
     else if (state.admin === false) body = Kit.lockScreen("Updates", "installs packages and changes system settings");
     else if (state.admin !== true) body = h("p", {}, "Loading…");
     else if (!state.data) body = [title("Updates", "Loading system information."), state.error ? banner("bad", state.error) : h("p", {}, "Loading…")];
-    else body = [state.error ? banner("bad", state.error) : null, (pages[state.page] || overview)(state.data)];
+    else {
+        const page = [(pages[state.page] || overview)(state.data)].flat();
+        body = [state.error ? banner("bad", state.error) : null, page[0], installRunPanel(), ...page.slice(1)];
+    }
     root.replaceChildren(
         h("header", { class: "topbar" }, h("div", { class: "brand", title: `Updates ${VERSION_LABEL}` },
             h("span", { class: "logo" }, icon("logo")), "Updates", h("span", { class: "sub" }, `v${VERSION_LABEL}`), typeof PluginUpdate === "undefined" || state.admin !== true ? null : PluginUpdate.badge({ name: "Updates", repo: "rzv1dk/cockpit-updates", installer: "updates", version: VERSION, versionFile: "VERSION" })),

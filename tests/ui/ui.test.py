@@ -112,12 +112,24 @@ const NOTIFY = {enabled: false, url: "", hasToken: false, version: "1.0.0", last
     limits: {backupDays: 3, diskPercent: 90, certDays: 14}};
 window.stubSpawn = (argv, input) => {
     window.ranCommands.push(argv);
-    if (argv[0] === "systemd-run") { window.startedJob = argv.slice(-3); return ""; }
+    if (argv[0] === "systemd-run") {
+        window.startedJob = argv.slice(-3);
+        const [action, target] = argv.slice(argv.indexOf("/usr/local/sbin/cockpit-updates-runner") + 1);
+        STATUS.running = {id: "20261219T060000Z-cccccccc", action, ...(target ? {target} : {}), started: Math.floor(Date.now() / 1000), status: "running"};
+        window.jobPolls = 0;
+        return "";
+    }
     if (argv[0] === "/usr/local/sbin/cockpit-scheduled-tasks-runner" && argv[1] === "tasks") return JSON.stringify(TASKS);
     const runner = argv.indexOf("/usr/local/sbin/cockpit-updates-runner");
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
-        if (command === "status") return JSON.stringify(STATUS);
+        if (command === "status") {
+            if (STATUS.running && ++window.jobPolls >= 3) {
+                STATUS.history.unshift({...STATUS.running, status: "ok", finished: Math.floor(Date.now() / 1000), user: "tester"});
+                STATUS.running = null;
+            }
+            return JSON.stringify(STATUS);
+        }
         if (command === "restart-window") { window.restartArgs = argv.slice(runner + 2); STATUS.restartWindow = {enabled: argv[runner + 2] === "enable", time: argv[runner + 3] || ""}; return JSON.stringify(STATUS.restartWindow); }
         if (command === "updates") return JSON.stringify(UPDATES);
         if (command === "apps") { window.appsChecked = window.appsChecked || arg === "check"; return JSON.stringify(APPS); }
@@ -125,7 +137,7 @@ window.stubSpawn = (argv, input) => {
         if (command === "web-redirect") return JSON.stringify({enabled: false, active: false, configured: false});
         if (command === "pages") return JSON.stringify(PAGES);
         if (command === "list-extracts") return "[]";
-        if (command === "log") return "Example log line\n";
+        if (command === "log") return arg === "20261219T060000Z-cccccccc" ? `Downloading the release\nChecked against GitHub's SHA-256\n${STATUS.running ? "" : "Completed successfully.\n"}` : "Example log line\n";
         if (command === "tasks") return JSON.stringify(TASKS);
         if (command === "task-preview") {
             const request = JSON.parse(input || "{}");
@@ -313,6 +325,16 @@ with tempfile.TemporaryDirectory() as folder:
         page.click("tr[data-app='emby'] button:text-is('Update to v4.10.1.0')")
         page.click(".modal button:text-is('Update')")
         page.wait_for_function("window.startedJob && window.startedJob.join(' ').endsWith('app-update emby')", timeout=10000)
+        # Its output is shown live on the page, in the same panel Plugins uses, until it finishes.
+        page.wait_for_selector(".panel:has-text('Updating Emby Server') pre:has-text('Checked against GitHub')", timeout=10000)
+        page.wait_for_selector(".panel:has-text('Updating Emby Server') .badge:has-text('Finished')", timeout=15000)
+        assert "Completed successfully." in page.locator("#install-log").inner_text()
+        shots(page, "apps-job", reload=False)
+        page.click(".panel:has-text('Updating Emby Server') button:text-is('Close')")
+        # Package updates use the same panel.
+        page.goto(f"{base}?n=44#/updates")
+        page.click("button:text-is('Preview available updates')")
+        page.wait_for_selector(".panel:has-text('Preview updates') .badge:has-text('Finished')", timeout=15000)
         # Security updates come first and are marked; a restart window can be set.
         page.goto(f"{base}?n=40#/updates")
         page.wait_for_selector(".banner >> text=1 security update", timeout=10000)
