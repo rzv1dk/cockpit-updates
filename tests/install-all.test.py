@@ -120,7 +120,7 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
                     asset.unlink()
 
 
-def run(base, root, *args, as_user=None):
+def run(base, root, *args, as_user=None, umask=None):
     (base / "installers.log").unlink(missing_ok=True)
     env = {"PATH": os.environ["PATH"], "INSTALL_ALL_TEST_RELEASES": str(base), "INSTALL_ALL_TEST_ROOT": str(root)}
     argv = ["sh", str(script), *args]
@@ -131,7 +131,8 @@ def run(base, root, *args, as_user=None):
         readable.parent.chmod(0o755)
         readable.chmod(0o644)
         argv = ["runuser", "-u", as_user, "--", "env", *[f"{k}={v}" for k, v in env.items()], "sh", str(readable), *args]
-    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60,
+                          preexec_fn=(lambda: os.umask(umask)) if umask is not None else None)
     log = base / "installers.log"
     done.calls = log.read_text().splitlines() if log.exists() else []
     return done
@@ -309,6 +310,20 @@ try:
             assert wrong.returncode != 0 and message in wrong.stderr, (args, wrong.stderr)
         user_run = run(base, root, "--user", USER, as_user=USER)
         assert user_run.returncode != 0 and "run it with sudo" in user_run.stderr
+
+        # Started with a umask that lets anyone write (umask 0): what root stages for installing is still not writable
+        # by other accounts, which could otherwise swap a helper before it is installed as root.
+        publish(base, release="4.0.0", code="4.0.0")
+        sc = base / "cockpit-storage-console"
+        with (sc / "install.sh").open("a") as f:
+            f.write('echo "umask $(umask)" >> "$INSTALL_ALL_TEST_RELEASES/installers.log"\n'
+                    'find "$(dirname "$0")/.." ! -type l -perm -0002 | sed "s/^/writable /" >> "$INSTALL_ALL_TEST_RELEASES/installers.log"\n')
+        sums(sc, "install.sh")
+        shutil.rmtree(root / "usr/share/cockpit/storage-console")  # so it is installed again
+        loose = run(base, root, "--user", USER, "--only", "storage-console,cloud-sync", umask=0)
+        assert loose.returncode == 0, loose.stdout + loose.stderr
+        assert "umask 0022" in loose.calls and not [c for c in loose.calls if c.startswith("writable")], loose.calls
+        assert not [p for p in (data / "cloud-sync").rglob("*") if p.stat().st_mode & 0o002], "the account's copy isn't writable by others"
 
         # Removing: Media Manager and Storage Console through their own uninstallers, Cloud Sync
         # and Settings moved to backups in the account's folder (restorable); nothing else changes.
