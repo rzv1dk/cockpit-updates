@@ -42,9 +42,10 @@ def mm_installer(version, how):
     """Stand-in for Media Manager's install.sh: records the call, installs like the real layout."""
     return (f'echo "media-manager-{how} $*" >> "$INSTALL_ALL_TEST_RELEASES/installers.log"\n'
             'r="$INSTALL_ALL_TEST_ROOT"; rel="$r/opt/cockpit-media-manager/releases/' + version + '"\n'
-            'mkdir -p "$rel/disk-usage" "$r/usr/local/share/cockpit"\n'
-            f'echo {version} > "$rel/VERSION"; echo {{}} > "$rel/disk-usage/manifest.json"\n'
+            'mkdir -p "$rel/cockpit-media-manager" "$rel/disk-usage" "$r/usr/local/share/cockpit"\n'
+            f'echo {version} > "$rel/VERSION"; echo {{}} > "$rel/cockpit-media-manager/manifest.json"; echo {{}} > "$rel/disk-usage/manifest.json"\n'
             'ln -sfn "$rel" "$r/opt/cockpit-media-manager/current"\n'
+            'ln -sfn "$r/opt/cockpit-media-manager/current/cockpit-media-manager" "$r/usr/local/share/cockpit/cockpit-media-manager"\n'
             'ln -sfn "$r/opt/cockpit-media-manager/current/disk-usage" "$r/usr/local/share/cockpit/disk-usage"\n')
 
 
@@ -249,7 +250,8 @@ try:
         # Older copies in the account's own Cockpit folder hid the system-wide installs:
         # they are moved aside so Cockpit loads the new ones.
         for pkg, files in (("storage-console", {"manifest.json": "{}", "app.js": 'const STORAGE_CONSOLE_VERSION = "0.0.1";\n'}),
-                           ("disk-usage", {"manifest.json": "{}"}), ("cockpit-plugins", {"manifest.json": "{}"})):
+                           ("cockpit-media-manager", {"manifest.json": "{}"}), ("disk-usage", {"manifest.json": "{}"}),
+                           ("cockpit-plugins", {"manifest.json": "{}"})):
             (data / pkg).mkdir(parents=True)
             for name, text in files.items():
                 (data / pkg / name).write_text(text)
@@ -258,7 +260,7 @@ try:
             shutil.chown(path, USER, USER)
         hidden = run(base, root, "--user", USER, "--only", "media-manager,storage-console")
         assert hidden.returncode == 0 and hidden.stdout.count("hides the system-wide install") == 2, hidden.stdout
-        assert not (data / "storage-console").exists() and not (data / "disk-usage").exists() and not (data / "cockpit-plugins").exists()
+        assert not any((data / p).exists() for p in ("storage-console", "cockpit-media-manager", "disk-usage", "cockpit-plugins"))
         assert (data / "storage-console-backups").is_dir() and (data / "cockpit-plugins-backups").is_dir()
         assert loads(hidden) == {"media-manager": "1.5.0", "storage-console": "1.5.0"}, hidden.stdout
         assert f"from {root}/usr/share/cockpit/storage-console" in hidden.stdout

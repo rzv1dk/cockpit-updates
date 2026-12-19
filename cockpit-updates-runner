@@ -30,7 +30,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -426,6 +426,83 @@ WantedBy=timers.target
     return restart_info()
 
 
+# ---------- Log retention: change records older than the chosen number of days are deleted (the same in every plugin) ----------
+KEEP_CHOICES = (7, 30, 90, 180, 365, 0)  # days; 0 keeps everything
+KEEP_DEFAULT = 90
+RECORD_NAME = re.compile(r"(\d{8}T\d{6}Z)-[0-9a-f]{8}")
+
+
+class LogSettingError(ValueError, RuntimeError):
+    """A refused log setting (a ValueError and a RuntimeError, so every helper reports it as a message)."""
+
+
+def keep_days():
+    try:
+        days = int((LOGS / ".keep-days").read_text().strip())
+    except (OSError, ValueError):
+        return KEEP_DEFAULT
+    return days if days in KEEP_CHOICES else KEEP_DEFAULT
+
+
+def change_records(older_than_days=None):
+    """This plugin's change records (ID.json and ID.log), optionally only those older than a number of days."""
+    if not LOGS.is_dir():
+        return []
+    cutoff = None
+    if older_than_days:
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=older_than_days)).strftime("%Y%m%dT%H%M%SZ")
+    found = []
+    for path in LOGS.iterdir():
+        match = RECORD_NAME.fullmatch(path.stem)
+        if match and path.suffix in (".json", ".log") and not path.is_symlink() and path.is_file() and (cutoff is None or match.group(1) < cutoff):
+            found.append(path)
+    return sorted(found)
+
+
+def remove_records(paths):
+    removed = set()
+    for path in paths:
+        try:
+            path.unlink()
+            removed.add(path.stem)
+        except OSError:
+            pass
+    return len(removed)
+
+
+def prune_logs():
+    """Delete records older than the retention setting; run after each new record, so the folder never grows forever."""
+    days = keep_days()
+    return remove_records(change_records(days)) if days else 0
+
+
+def logs_info():
+    return {"keepDays": keep_days(), "choices": list(KEEP_CHOICES), "records": len({p.stem for p in change_records()})}
+
+
+def logs_keep(value):
+    if not str(value).isdigit() or int(value) not in KEEP_CHOICES:
+        raise LogSettingError("Keep logs for 7, 30, 90, 180 or 365 days, or 0 to keep them all.")
+    days = int(value)
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+    (LOGS / ".keep-days").write_text(f"{days}\n")
+    removed = prune_logs()
+    (lambda action, details: write_record(action, "ok", details))("log retention changed", ("Keep logs for " + (f"{days} days" if days else "ever") + f". {removed} older records deleted."))
+    return {**logs_info(), "removed": removed}
+
+
+def logs_clear():
+    """Delete every change record of this plugin, then record that it was done (so clearing is never silent).
+    Refused while a package operation is running, as its record is still being written."""
+    lock = take_lock()
+    try:
+        removed = remove_records(change_records())
+    finally:
+        os.close(lock)
+    (lambda action, details: write_record(action, "ok", details))("logs cleared", f"{removed} records deleted.")
+    return {**logs_info(), "removed": removed}
+
+
 def write_record(action, status, text):
     """A record in Logs, like the ones package operations write."""
     LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
@@ -441,6 +518,7 @@ def write_record(action, status, text):
     (LOGS / f"{ident}.log").write_text(text + "\n")
     (LOGS / f"{ident}.json").write_text(json.dumps({"id": ident, "action": action, "status": status, "started": now.isoformat(),
                                                     "finished": now.isoformat(), "user": user or "the restart window"}))
+    prune_logs()
 
 
 def restart_if_needed():
@@ -561,6 +639,7 @@ def preflight(log):
     return result
 
 def job(action, target=""):
+    prune_logs()  # package operations add records too
     now = datetime.datetime.now(datetime.timezone.utc)
     ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
     record = {"id": ident, "action": action, "started": now.isoformat(), "status": "running", "pid": os.getpid()}
@@ -984,7 +1063,7 @@ COCKPIT_CORE = {"cockpit", "cockpit-bridge", "cockpit-ws", "cockpit-system"}
 # This collection's plugins: removed with install-all.sh, which also handles their services.
 COLLECTION = {"storage-console": "storage-console", "cloud-sync": "cloud-sync", "cockpit-updates": "updates", "cockpit-settings": "updates",
               "cockpit-system": "updates",
-              "disk-usage": "media-manager", "cockpit-plugins": "media-manager",
+              "cockpit-media-manager": "media-manager", "disk-usage": "media-manager", "cockpit-plugins": "media-manager",
               "cockpit-network": "network", "tailscale": "network", "cockpit-scheduled-tasks": "scheduled-tasks",
               "cockpit-webhooks": "webhooks"}
 PAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -1586,6 +1665,12 @@ def main(args):
         raise RuntimeError("Scheduled tasks and webhooks have moved to the Scheduled Tasks and Webhooks plugins. Install them from Updates > Plugins.")
     elif args == ["migrate"]:
         print(json.dumps(migrate()))
+    elif args == ["logs-info"]:
+        print(json.dumps(logs_info()))
+    elif len(args) == 2 and args[0] == "logs-keep":
+        print(json.dumps(logs_keep(args[1])))
+    elif args == ["logs-clear"]:
+        print(json.dumps(logs_clear()))
     elif args == ["clear"]:
         print(json.dumps(clear()))
     elif len(args) in (2, 3) and args[0] == "schedule":

@@ -13,7 +13,7 @@ cockpit.transport={wait:fn=>fn(),host:"localhost",csrf_token:"test",uri:path=>`h
 if(!doc.createElementNS)doc.createElementNS=(ns,tag)=>Object.assign(doc.createElement(tag),{setAttribute(){},set innerHTML(v){}});
 const ctx=vm.createContext({cockpit,document:doc,Node:N,console,URL,TextEncoder,btoa,setTimeout:()=>0,clearTimeout(){}});
 vm.runInContext(fs.readFileSync(path.join(__dirname,"..","system.js"),"utf8")+"\n"+fs.readFileSync(path.join(__dirname,"..","app.js"),"utf8"),ctx);
-vm.runInContext('Kit={tiles:(items)=>h("div",{},items.filter(Boolean).map(i=>[i.label," ",i.value," ",i.sub||""])),toast(){},confirm:async()=>true,lockScreen:()=>h("div",{},"Administrative access needed"),watchAdmin(){}};',ctx);
+vm.runInContext('Kit={tiles:(items)=>h("div",{},items.filter(Boolean).map(i=>[i.label," ",i.value," ",i.sub||""])),toast(){},confirm:async()=>true,lockScreen:()=>h("div",{},"Administrative access needed"),watchAdmin(){},logControls:()=>h("div",{},"Keep logs"),settingsTransfer:()=>h("div",{},"Export settings")};',ctx);
 const nodes=n=>Array.isArray(n)?n.flatMap(nodes):n instanceof N?[n,...n.children.flatMap(nodes)]:[];
 const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatMap(words):[String(n)];
 (async()=>{
@@ -33,7 +33,7 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     let captured,started=[];
     ctx.capture=(...a)=>{captured=a};ctx.start=(...a)=>{started.push(a);return Promise.resolve()};
     vm.runInContext('modal=(...a)=>capture(...a); SYS.start=(...a)=>start(...a); refresh=async()=>{}; toast=()=>{}; render=()=>{};',ctx);
-    ctx.d={version:"0.12.0",os:{id:"ubuntu",version:"26.04",name:"Ubuntu",host:"test"},cron:"active",cronEnabled:"enabled",schedule:{enabled:false,time:"02:30"},preflight:{ready:true,fresh:true,target:"26.10",os:{version:"26.04",host:"test"},errors:[],warnings:[]},running:null,releaseTool:true};
+    ctx.d={version:"0.13.0",os:{id:"ubuntu",version:"26.04",name:"Ubuntu",host:"test"},cron:"active",cronEnabled:"enabled",schedule:{enabled:false,time:"02:30"},preflight:{ready:true,fresh:true,target:"26.10",os:{version:"26.04",host:"test"},errors:[],warnings:[]},running:null,releaseTool:true};
     let page=vm.runInContext("release(d)",ctx);
     let button=nodes(page).find(n=>n.tag==="button"&&words(n).includes("Start Ubuntu release upgrade"));
     assert(button&&!button.disabled);
@@ -91,9 +91,9 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     assert(words(page).some(x=>x.includes("2.0 KiB")));
     // Plugins page: versions, release comparison and the Media Manager update path.
     vm.runInContext(`state.admin=true; state.plugins={plugins:SYS.PLUGINS.map(p=>({...p,installed:p.id!=="cloud-sync",
-        version:{"storage-console":"0.2.22","cockpit-updates":"0.1.10","disk-usage":"1.1.0"}[p.id]||null,path:"/x"}))};
+        version:{"storage-console":"0.2.22","cockpit-updates":"0.1.10","cockpit-media-manager":"1.1.0"}[p.id]||null,path:"/x"}))};
         state.pluginsChecked=true; state.pluginLatest={"storage-console":{tag:"v0.2.22",source:"release"},"cloud-sync":{tag:"v1.2.0",source:"release"},
-        "cockpit-updates":{tag:"v0.1.11",source:"release"},"disk-usage":{tag:"v1.2.0",source:"release"}};`,ctx);
+        "cockpit-updates":{tag:"v0.1.11",source:"release"},"cockpit-media-manager":{tag:"v1.2.0",source:"release"}};`,ctx);
     page=vm.runInContext("pluginsPage()",ctx);
     const text=words(page).join(" ");
     for (const expected of ["Up to date (v0.2.22)","Not installed","Open Updates","Update available: v1.2.0","Get it on GitHub"])
@@ -102,7 +102,7 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     // With the installer helper: the newest of release and main branch, Update and Update all.
     vm.runInContext(`state.plugins.installAll=true; state.pluginLatest={"storage-console":{tag:"v0.2.23",source:"main",release:"v0.2.22",main:"v0.2.23"},
         "cloud-sync":{tag:"v1.2.0",source:"main",release:"v1.1.5",main:"v1.2.0"},"cockpit-updates":{tag:"v0.1.10",source:"release",release:"v0.1.10",main:"v0.1.10"},
-        "disk-usage":{tag:"v2.3.0",source:"main",release:"v1.0.1",main:"v2.3.0"}};`,ctx);
+        "cockpit-media-manager":{tag:"v2.3.0",source:"main",release:"v1.0.1",main:"v2.3.0"}};`,ctx);
     page=vm.runInContext("pluginsPage()",ctx);
     const newest=words(page).join(" ");
     for (const expected of ["Update available: v2.3.0 (main branch)","Up to date (v0.1.10)","Release v1.0.1 · main branch v2.3.0","Update all"])
@@ -203,7 +203,7 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
         vm.runInContext(fs.readFileSync(path.join(__dirname,"..","system.js"),"utf8")+";this.SYS=SYS",main);
         const byId=Object.fromEntries(main.SYS.PLUGINS.map(p=>[p.id,p]));
         assert.strictEqual((await main.SYS.githubMain(byId["storage-console"])).tag,"v0.2.23");
-        assert.strictEqual((await main.SYS.githubMain(byId["disk-usage"])).tag,"v2.3.0");
+        assert.strictEqual((await main.SYS.githubMain(byId["cockpit-media-manager"])).tag,"v2.3.0");
         assert.strictEqual(mainCalls.at(-1)[0].at(-1),"https://github.com/rzv1dk/cockpit-media-manager/raw/main/payload/VERSION");
         replies["VERSION"]="<html>not a version</html>";
         await assert.rejects(main.SYS.githubMain(byId["cloud-sync"]),/did not state a version/);

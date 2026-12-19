@@ -153,4 +153,24 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "run/reboot-required").write_text("*** System restart required ***\n")
     n.watch()
     assert [t for t, _, _ in sent if t.startswith("Restart needed")], sent
-print("Notifications: settings, private token, takeover of task alerts, per-event sending, and watch (journal failures, failed updates, storage problems, firewall off, overdue backups, disk space, restart needed, expiring certificates, each once) tests passed.")
+    # Plugin updates: once a day, each new version once.
+    sent.clear()
+    n.save({"enabled": True, "url": "https://ntfy.example/alerts", "events": {k: k == "plugin-updates" for k in n.EVENTS}}, "tester")
+    n.installed_plugins = lambda: {"Network": "1.5.0", "Webhooks": "1.4.0"}
+    n.github_version = lambda repo, f: {"rzv1dk/cockpit-network": "1.6.0", "rzv1dk/cockpit-webhooks": "1.4.0"}.get(repo)
+    st = json.loads(n.STATE.read_text()); st.pop("pluginsChecked", None); n.STATE.write_text(json.dumps(st))
+    n.watch()
+    assert [t for t, _, _ in sent] == [f"Update available: Network v1.6.0 on {n.host()}"], sent
+    assert sent[0][2] == "info" and "v1.5.0 is installed" in sent[0][1]
+    sent.clear()
+    n.watch()
+    assert sent == [], "not again within the day"
+    st = json.loads(n.STATE.read_text()); st["pluginsChecked"] = 0; n.STATE.write_text(json.dumps(st))
+    n.watch()
+    assert sent == [], "the same version isn't told twice"
+    n.github_version = lambda repo, f: "1.7.0" if repo == "rzv1dk/cockpit-network" else None
+    st = json.loads(n.STATE.read_text()); st["pluginsChecked"] = 0; n.STATE.write_text(json.dumps(st))
+    n.watch()
+    assert [t for t, _, _ in sent] == [f"Update available: Network v1.7.0 on {n.host()}"], sent
+    assert n.newer("1.10.0", "1.9.9") and not n.newer("1.4.0", "1.4.0")
+print("Notifications: settings, private token, takeover of task alerts, per-event sending, and watch (journal failures, failed updates, storage problems, firewall off, overdue backups, disk space, restart needed, expiring certificates, plugin updates, each once) tests passed.")

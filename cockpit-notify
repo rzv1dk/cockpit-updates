@@ -14,6 +14,7 @@ Commands (JSON on standard output, errors on standard error with exit status 1):
                                failures since the last check and send one message for each
   migrate                      take over Scheduled Tasks' own failure alerts (once)
 """
+import contextlib
 import datetime
 import fnmatch
 import json
@@ -53,6 +54,7 @@ EVENTS = {
     "disk": ("Disk space", []),                # a filesystem fuller than N percent
     "restart": ("Restart needed", []),         # updates need a restart
     "certificates": ("Certificates", []),      # a TLS certificate (Cockpit, Let's Encrypt, Caddy) expiring within N days
+    "plugin-updates": ("Plugin updates", []),  # a newer version of an installed plugin on GitHub (checked once a day)
 }
 LIMITS = {"backupDays": (3, 1, 60), "diskPercent": (90, 50, 99), "certDays": (14, 1, 90)}  # default, lowest, highest
 CLOUD_SYNC_JOBS = [ROOT / "etc/cockpit-cloud-sync/jobs.json", ROOT / "etc/cloud-sync/jobs.json"]
@@ -60,6 +62,15 @@ CLOUD_SYNC_HISTORY = [ROOT / "var/lib/cockpit-cloud-sync/history.tsv", ROOT / "v
 REBOOT_FLAG = ROOT / "run/reboot-required"
 CERT_GLOBS = ["etc/cockpit/ws-certs.d/*.cert", "etc/letsencrypt/live/*/cert.pem",
               "var/lib/caddy/.local/share/caddy/certificates/*/*/*.crt"]
+# The collection's plugins: the Cockpit package names they may be installed under, the repository and its version file.
+PLUGINS = [("Updates", ["cockpit-updates", "cockpit-settings"], "rzv1dk/cockpit-updates", "VERSION"),
+           ("Network", ["cockpit-network"], "rzv1dk/cockpit-network", "VERSION"),
+           ("Scheduled Tasks", ["cockpit-scheduled-tasks"], "rzv1dk/cockpit-scheduled-tasks", "VERSION"),
+           ("Webhooks", ["cockpit-webhooks"], "rzv1dk/cockpit-webhooks", "VERSION"),
+           ("Storage Console", ["storage-console"], "rzv1dk/cockpit-storage-console", "VERSION"),
+           ("Cloud Sync", ["cloud-sync"], "rzv1dk/cockpit-cloud-sync", "VERSION"),
+           ("Media Manager", ["cockpit-media-manager", "disk-usage"], "rzv1dk/cockpit-media-manager", "payload/VERSION")]
+SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 STORAGE_FEEDS = [ROOT / "etc/cockpit-storage-console/health-feed.conf", ROOT / "etc/storage-console/health-feed.conf"]
 UFW_CONF = ROOT / "etc/ufw/ufw.conf"
 
@@ -398,6 +409,66 @@ def firewall_enabled():
         return None
 
 
+def installed_plugins():
+    """{plugin name: installed version}, from the Cockpit packages cockpit-bridge lists (system-wide and per account)."""
+    try:
+        out = subprocess.run(["cockpit-bridge", "--packages"], capture_output=True, text=True, timeout=30,
+                             env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    paths = {}
+    for line in out.splitlines():
+        name, path = line.split()[:1], re.search(r"\s(/\S+)\s*$", line)
+        if name and path:
+            paths[name[0]] = Path(path[1])
+    found = {}
+    for label, packages, _repo, _file in PLUGINS:
+        for package in packages:
+            if package not in paths:
+                continue
+            for candidate in (paths[package] / "VERSION", paths[package].resolve().parent / "VERSION"):
+                with contextlib.suppress(OSError):
+                    if SEMVER.fullmatch(candidate.read_text().strip()):
+                        found[label] = candidate.read_text().strip()
+                        break
+            if label not in found:
+                with contextlib.suppress(OSError):
+                    m = re.search(r'VERSION = "(\d+\.\d+\.\d+)"', (paths[package] / "app.js").read_text())
+                    if m:
+                        found[label] = m[1]
+            if label in found:
+                break
+    return found
+
+
+def github_version(repo, version_file):
+    """The version on the repository's main branch (what one-click updates install when it is the newest)."""
+    url = f"https://github.com/{repo}/raw/main/{version_file}"
+    try:
+        with urllib.request.build_opener(HTTPSOnly).open(urllib.request.Request(url, headers={"User-Agent": "cockpit-notify"}), timeout=20) as response:
+            text = response.read(4096).decode("utf-8", "replace").strip()
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return text if SEMVER.fullmatch(text) else None
+
+
+def newer(a, b):
+    return tuple(map(int, SEMVER.fullmatch(a).groups())) > tuple(map(int, SEMVER.fullmatch(b).groups()))
+
+
+def plugin_updates():
+    """Installed plugins with a newer version on GitHub: [(name, installed, newest)]."""
+    found = []
+    installed = installed_plugins()
+    for label, _packages, repo, version_file in PLUGINS:
+        if label not in installed:
+            continue
+        latest = github_version(repo, version_file)
+        if latest and newer(latest, installed[label]):
+            found.append((label, installed[label], latest))
+    return found
+
+
 def watch():
     s = settings()
     if not s["enabled"] or not s["url"]:
@@ -474,6 +545,16 @@ def watch():
                 messages.append((f"Certificate expiring on {host()}", f"{c['path']} expires on {c['end']} ({max(c['days'], 0)} days)." if c["days"] >= 0
                                  else f"{c['path']} expired on {c['end']}."))
         state["certificates"] = current
+    if s["events"]["plugin-updates"] and now - int(state.get("pluginsChecked") or 0) >= 86400:
+        # Once a day, and each new version once: GitHub isn't asked every ten minutes.
+        state["pluginsChecked"] = now
+        told = state.get("pluginUpdates") or {}
+        for label, current, latest in plugin_updates():
+            if told.get(label) != latest:
+                messages.append((f"Update available: {label} v{latest} on {host()}",
+                                 f"{label} v{latest} is available (v{current} is installed). Update it from its title bar, or Updates > Plugins, in Cockpit on {host()}.", "info"))
+                told[label] = latest
+        state["pluginUpdates"] = told
     state["checked"] = now
     write_private(STATE, state)
     sent = 0

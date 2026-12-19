@@ -71,7 +71,7 @@ const SYS = (() => {
           versionFile: "VERSION", installer: "cloud-sync" },
         { id: "cockpit-updates", name: "Updates", repo: "rzv1dk/cockpit-updates", open: "/cockpit-updates/settings",
           versionFile: "VERSION", installer: "updates" },
-        { id: "disk-usage", name: "Media Manager", repo: "rzv1dk/cockpit-media-manager", open: "/disk-usage/settings",
+        { id: "cockpit-media-manager", legacy: ["disk-usage"], name: "Media Manager", repo: "rzv1dk/cockpit-media-manager", open: "/cockpit-media-manager/settings",
           versionFile: "payload/VERSION", installer: "media-manager" },
         { id: "cockpit-scheduled-tasks", name: "Scheduled Tasks", repo: "rzv1dk/cockpit-scheduled-tasks", open: "/cockpit-scheduled-tasks",
           versionFile: "VERSION", installer: "scheduled-tasks" },
@@ -146,18 +146,19 @@ def version(name, path):
             return m[1] if m and VERSION.fullmatch(m[1]) else None
         except OSError:
             return None
-    if name == "disk-usage":
+    if name in ("cockpit-media-manager", "disk-usage"):
         return text(p.resolve() / ".." / "VERSION")
     return text(p / "VERSION")
 names = sys.argv[1:]
 print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[n])} for n in names if n in found},
                   "installAll": os.access("${INSTALL_ALL}", os.X_OK)}))`;
     async function plugins() {
-        const local = JSON.parse(await run(["python3", "-I", "-c", PLUGINS_SCRIPT, ...PLUGINS.map(p => p.id)], false));
+        const local = JSON.parse(await run(["python3", "-I", "-c", PLUGINS_SCRIPT, ...PLUGINS.flatMap(p => [p.id, ...(p.legacy || [])])], false));
+        // A plugin still installed under an earlier package name (Media Manager before 2.10.0: disk-usage) is found there.
+        const at = p => [p.id, ...(p.legacy || [])].map(id => local.plugins[id]).find(Boolean);
         return {
             installAll: Boolean(local.installAll),
-            plugins: PLUGINS.map(p => ({ ...p, installed: Boolean(local.plugins[p.id]),
-                version: local.plugins[p.id]?.version || null, path: local.plugins[p.id]?.path || null })),
+            plugins: PLUGINS.map(p => ({ ...p, installed: Boolean(at(p)), version: at(p)?.version || null, path: at(p)?.path || null })),
         };
     }
     const listExtracts = async () => JSON.parse(await run([RUNNER, "list-extracts"], false));

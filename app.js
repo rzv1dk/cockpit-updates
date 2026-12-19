@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.12.0";
+const VERSION = "0.13.0";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -179,15 +179,6 @@ function showLog(entry) {
     }
     modal(`Log — ${entry.action}`, [h("p", { class: "help" }, "Showing the last 128 KiB; the complete log remains on disk."), button("Refresh log", update), output], null, null);
     update();
-}
-function clearLogs() {
-    modal("Clear logs and history", h("p", {}, "Permanently delete all of this plugin's log files and their history records? Package settings, schedules and the release preflight are kept. Clearing is refused while an operation is running."),
-        "Clear logs", async () => {
-            const r = await SYS.clear();
-            toast(`Removed ${r.removed} log and history files.`);
-            await refresh();
-            if (state.page === "logs") await loadFeed();
-        });
 }
 async function generateExtract() {
     if (state.extractBusy || state.extractDownloading) return;
@@ -506,9 +497,9 @@ function logsPage(d) {
             list.length > shown.length ? h("div", { class: "toolbar" }, button(`Show more (${list.length - shown.length} left)`, () => { state.feedShown += 200; render() })) : null,
             feed?.truncated || feed?.capped?.length ? h("p", { class: "help" }, `Only the newest entries are loaded${feed.capped?.length ? ` (for ${feed.capped.map(c => FEED_SOURCES[c]).join(", ")})` : ""}; choose a shorter time range or the Errors level to see older ones.`) : null,
             h("p", { class: "help" }, `Times are in the server's time zone${feed?.timezone ? `, ${feed.timezone}` : ""}. Click an entry for the full text. Changes made in Updates and the other plugins are always listed; the level applies to the other sources. The firewall's entries need logging on (Network → Firewall → Settings).`)),
-        panel("This plugin's own logs",
-            h("p", { class: "help" }, "Updates keeps a log file for each change it makes (shown under Changes). Clearing deletes those files and the history, not the system's logs. It is refused during a running operation. Logs are restricted to administrators and may contain repository URLs or other sensitive system details."),
-            h("div", { class: "toolbar" }, button("Clear this plugin's logs", clearLogs, { disabled: d.version !== VERSION || !!d.running || state.busy })))];
+        panel("Keep logs",
+            h("p", { class: "help" }, "Updates keeps a record for each change it makes (shown under Changes). Older records are deleted automatically after the time you choose; Clear logs deletes them all now (refused while an operation runs). Neither touches the system's logs or the other plugins' records, which each plugin keeps under its own Logs. Records are restricted to administrators and may contain repository URLs or other sensitive system details."),
+            Kit.logControls({ name: "Updates", helper: ["/usr/local/sbin/cockpit-updates-runner"], onChange: () => { void refresh(); if (state.page === "logs") void loadFeed() } }))];
 }
 function webAccessPanel() {
     return panel("Cockpit web access",
@@ -539,7 +530,8 @@ function notifyPanel() {
         "stale-backups": ["a scheduled backup hasn't succeeded for", limitInput("backupDays", 1, 60, "days")],
         disk: ["a filesystem is fuller than", limitInput("diskPercent", 50, 99, "%")],
         restart: "updates need a restart",
-        certificates: ["a certificate (Cockpit, Let's Encrypt, Caddy) expires within", limitInput("certDays", 1, 90, "days")] };
+        certificates: ["a certificate (Cockpit, Let's Encrypt, Caddy) expires within", limitInput("certDays", 1, 90, "days")],
+        "plugin-updates": "a newer version of an installed plugin is on GitHub (checked once a day)" };
     const events = Object.entries(n.labels).map(([key, label]) => h("div", { class: "notify-event" }, h("label", { class: "check" },
         h("input", { type: "checkbox", value: key, checked: n.events[key] }), " ", label), h("span", { class: "sub" }, " · ", WHEN[key] || "")));
     const settings = () => ({ enabled: enabled.checked, url: url.value.trim(), ...(token.value ? { token: token.value.trim() } : {}),
@@ -569,9 +561,41 @@ function notifyPanel() {
             button(state.notifyBusy ? "Saving…" : "Save", () => void save(false), { kind: "primary", disabled: state.notifyBusy }),
             button("Save and send a test", () => void save(true), { disabled: state.notifyBusy })));
 }
+/* Export and import: the three settings Updates keeps. "Already here" means set up here (on, or an address entered). */
+async function exportUpdates() {
+    const d = await SYS.status();
+    let notifications = null;
+    try { const n = await SYS.notifyStatus(); notifications = { enabled: n.enabled, url: n.url, events: n.events, limits: n.limits } } catch (_) { /* not installed */ }
+    return { plugin: "updates", version: VERSION, exported: new Date().toISOString(),
+        schedule: d.schedule?.error ? null : { enabled: !!d.schedule?.enabled, time: d.schedule?.time || "" },
+        restartWindow: d.restartWindow ? { enabled: !!d.restartWindow.enabled, time: d.restartWindow.time || "" } : null, notifications };
+}
+async function importUpdates(data, replace) {
+    const d = await SYS.status();
+    const result = { created: [], updated: [], skipped: [], failed: [] };
+    const apply = async (label, incoming, isSet, change) => {
+        if (!incoming) return;
+        if (isSet && !replace) { result.skipped.push(label); return }
+        try { await change(incoming); result[isSet ? "updated" : "created"].push(label) }
+        catch (e) { result.failed.push({ name: label, error: e.message || String(e) }) }
+    };
+    await apply("daily update schedule", data.schedule, !!d.schedule?.enabled,
+        s => SYS.schedule(s.enabled ? "enable" : "disable", s.time));
+    await apply("restart window", data.restartWindow, !!d.restartWindow?.enabled,
+        r => SYS.restartWindow(r.enabled ? "enable" : "disable", r.time));
+    let current = null;
+    try { current = await SYS.notifyStatus() } catch (_) { /* not installed */ }
+    if (data.notifications && !current) result.failed.push({ name: "notifications", error: "the notification helper isn't installed" });
+    else await apply("notifications", data.notifications, !!(current?.enabled || current?.url),
+        async n => SYS.notifySave({ settings: { enabled: !!n.enabled, url: n.url || "", events: n.events || {}, limits: n.limits || {} }, user: (await cockpit.user()).name }));
+    return result;
+}
 function settingsPage(d) {
     const stale = d.version && d.version !== VERSION;
     return [title("Settings", "Notifications, Cockpit web access, and where Updates keeps things."), warnings(d), notifyPanel(), webAccessPanel(),
+        panel("Export and import", h("p", { class: "help" }, "Save Updates' settings (the daily update schedule, the restart window and the notification settings) to a file, to keep or to load on another server. The notification access token isn't included."),
+            Kit.settingsTransfer({ name: "Updates", plugin: "updates", filename: "updates-settings.json", exportData: exportUpdates, importData: importUpdates,
+                onDone: () => void refresh(), describe: d => ["schedule", "restartWindow", "notifications"].filter(k => d[k]).length + " settings" })),
         panel("About",
             h("p", {}, `Interface version: ${VERSION_LABEL} · Helper version: ${d.version || "unknown"}`),
             stale ? banner("warn", "The interface and helper versions differ. Update it in Plugins to bring them back in step.") : null,
@@ -962,7 +986,7 @@ function render() {
     else body = [state.error ? banner("bad", state.error) : null, (pages[state.page] || overview)(state.data)];
     root.replaceChildren(
         h("header", { class: "topbar" }, h("div", { class: "brand", title: `Updates ${VERSION_LABEL}` },
-            h("span", { class: "logo" }, icon("logo")), "Updates", h("span", { class: "sub" }, `v${VERSION_LABEL}`)),
+            h("span", { class: "logo" }, icon("logo")), "Updates", h("span", { class: "sub" }, `v${VERSION_LABEL}`), typeof PluginUpdate === "undefined" || state.admin !== true ? null : PluginUpdate.badge({ name: "Updates", repo: "rzv1dk/cockpit-updates", installer: "updates", version: VERSION, versionFile: "VERSION" })),
             h("span", { class: "spacer" }),
             state.admin === false
                 ? h("span", { class: "chip warn", title: "Turn on administrative access in Cockpit's top bar" }, icon("lock"), "Limited access")

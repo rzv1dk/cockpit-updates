@@ -50,6 +50,7 @@ jobs:
       - name: Simulated safety tests
         run: |
           python3 tests/runner.test.py
+          python3 tests/logs.test.py
           python3 tests/notify.test.py
           node tests/settings.test.js
           sudo python3 tests/install-all.test.py
@@ -66,7 +67,7 @@ jobs:
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-updates
-          install -m 0644 cockpit-kit.js plugin-update.js cockpit-kit.css app.js system.js app.css index.html manifest.json README.md VERSION build/stage/cockpit-updates/
+          install -m 0644 cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css app.js system.js app.css index.html manifest.json README.md VERSION build/stage/cockpit-updates/
           install -m 0755 cockpit-updates-runner cockpit-notify build/stage/cockpit-updates/
           install -d build/stage/cockpit-updates/redirect
           install -m 0644 redirect/* build/stage/cockpit-updates/redirect/

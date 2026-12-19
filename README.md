@@ -2,14 +2,20 @@
 
 Updates (called Settings until 0.8.0, and System before 0.2.7; the repository and its server names were cockpit-settings until 0.12.0, which moves them over by itself and leaves a page that sends old /cockpit-settings links here) is a local Cockpit plugin for Debian and Ubuntu package patching and for managing the other Cockpit plugins. It is independent of Cloud Sync and Storage Console, but uses their layout and colors.
 
+## Shared with the other plugins
+
+- **Version and one-click update in the title bar.** Next to the version number, the title bar shows whether it is the newest on GitHub (the latest release, or the main branch when that is newer). When it isn't, **Update to vX.Y.Z** installs it, with the progress in a dialog, then **Reload to finish update**. The check is kept for an hour. One-click updates need [Updates](https://github.com/rzv1dk/cockpit-updates), which installs the collection's installer.
+- **Keep logs.** Every change is recorded, with who made it, in `/var/log/cockpit-updates`. On the Logs page, choose how long records are kept (7 days to a year, or forever; 90 days unless changed): older ones are deleted automatically. **Clear logs** deletes them all now and keeps one record saying who cleared them.
+- **Export and import settings** (Settings): the daily update schedule, the restart window and the notification settings, to keep or to load on another server. The notification access token isn't included.
+
 ## What it does
 
 - Refresh APT package indexes, preview available package upgrades, and run `apt-get upgrade` as separate actions.
 - Show the number and names of available upgrades on the page using a read-only APT simulation against cached package indexes. Held-back or phased packages are reported separately. Refresh indexes explicitly to check for newer repository data.
 - Show whether the next Ubuntu release is offered by the official release upgrader, or whether Debian's official stable major version is newer. This is informational and does not replace a release-upgrade preflight.
 - Optionally schedule a daily index refresh and package upgrade using only `/etc/cron.d/cockpit-updates`. The schedule is disabled until explicitly enabled and uses the server's local time. It does not alter shared cron or other schedules.
-- Run operations through a root-owned helper, serialize this plugin's jobs, capture logs, and clear its completed logs and history after confirmation. Logs may contain sensitive repository URLs and are readable only by administrators.
-- Show warnings when `apt-daily-upgrade.timer` is active, or when another site patch job described in `/etc/cockpit-updates/other-patcher.json` is active. That optional file names the job and its systemd timer and service, for example `{"name": "Nightly patch script", "timer": "nightly-patch.timer", "service": "nightly-patch.service", "lock": "/run/lock/nightly-patch.lock"}`. When a `lock` is given, Settings jobs also take that lock, so one job may wait or fail while the other runs. The Settings plugin does not disable or change the other job, which may have its own reboot policy.
+- Run operations through a root-owned helper, serialize this plugin's jobs, capture logs, delete records older than the chosen time (90 days unless changed), and clear them all after confirmation. Logs may contain sensitive repository URLs and are readable only by administrators.
+- Show warnings when `apt-daily-upgrade.timer` is active, or when another site patch job described in `/etc/cockpit-updates/other-patcher.json` is active. That optional file names the job and its systemd timer and service, for example `{"name": "Nightly patch script", "timer": "nightly-patch.timer", "service": "nightly-patch.service", "lock": "/run/lock/nightly-patch.lock"}`. When a `lock` is given, Updates jobs also take that lock, so one job may wait or fail while the other runs. Updates does not disable or change the other job, which may have its own reboot policy.
 - For Ubuntu, run an explicit preflight and then offer a separately confirmed one-click upgrade to the **next** release offered by `do-release-upgrade`. Debian package updates are supported, but one-click Debian distribution release upgrades are not implemented; they need the official interactive release procedure and review of APT sources. A kernel package upgrade is a routine APT upgrade, not necessarily a distribution release upgrade.
 - Select **Generate and download system extract** on the Overview page to save a private timestamped `.tar.gz` under `~/system-extracts/` as the logged-in account and start a browser download of the same file. **Download again** retries without generating another archive. Use **Saved extracts** to download earlier archives. Extract each archive to a separate directory and compare `configuration.json` with `diff -u`. The file includes package versions and selection, service enablement, mount targets/types, network addresses and routes, selected kernel settings, and available container limits. The archive also includes resource summaries and a bounded folder listing. It does not collect raw service configuration, repository credentials, mount options, or file data; migrate those separately where needed.
 
@@ -21,7 +27,7 @@ Updates (called Settings until 0.8.0, and System before 0.2.7; the repository an
 
 ## Logs
 
-**System → Logs** puts the server's logs on one timeline, newest first: **changes made in Settings and its plugins (Network, Scheduled Tasks and Webhooks)** (updates, plugins, scheduled tasks, webhooks, firewall, port forwarding and proxies, with who made them and the full log of each), the **system journal**, the **firewall** (connections ufw blocked, allowed or limited, when its logging is on), **sign-ins and sudo** (successful and failed SSH and console sign-ins, sudo commands), **packages** (apt installs, upgrades and removals, from `/var/log/apt/history.log`), and **scheduled task and webhook runs** (how each run ended, and each webhook call). Choose the source, the level (errors; warnings and errors; or everything; changes are always listed), and the time (the last hour up to 30 days), and search the text. Click an entry for its full text and a link to the page it belongs to. **Clear Settings' logs** deletes only Settings' own log files and history.
+**System → Logs** puts the server's logs on one timeline, newest first: **changes made in Updates and the other plugins (Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager)** (updates, plugins, scheduled tasks, webhooks, firewall, port forwarding and proxies, with who made them and the full log of each), the **system journal**, the **firewall** (connections ufw blocked, allowed or limited, when its logging is on), **sign-ins and sudo** (successful and failed SSH and console sign-ins, sudo commands), **packages** (apt installs, upgrades and removals, from `/var/log/apt/history.log`), and **scheduled task and webhook runs** (how each run ended, and each webhook call). Choose the source, the level (errors; warnings and errors; or everything; changes are always listed), and the time (the last hour up to 30 days), and search the text. Click an entry for its full text and a link to the page it belongs to. **Clear Settings' logs** deletes only Settings' own log files and history.
 
 ## Scheduled tasks and webhooks
 
@@ -39,11 +45,11 @@ Ubuntu release preflight refreshes package indexes, checks `dpkg --audit`, simul
 
 The Ubuntu release action uses `DistUpgradeViewNonInteractive`, which automatically accepts prompts. It may remove packages, disable third-party repositories, restart services, or reboot. It is **never scheduled**. Before starting, the user must acknowledge the risks, affirm that a restorable backup or snapshot has been verified, and type the target release. The tool cannot verify the backup. Multiple sequential release upgrades may be needed to reach a later version; unsupported development releases are not requested.
 
-Clearing logs deletes only this plugin's completed log files and its history records. It refuses to run while a Settings plugin operation holds its lock. It does not clear APT, dpkg or other plugins' logs.
+Clearing logs deletes only this plugin's completed log files and its history records, and leaves one record saying who cleared them. It refuses to run while an Updates operation holds its lock. It does not clear APT, dpkg or other plugins' logs.
 
 ## Install or update everything
 
-One command installs or updates all seven plugins (Media Manager, Storage Console, Cloud Sync, Webhooks, Scheduled Tasks, Network and Settings) from their latest releases on Debian or Ubuntu. Replace `yourname` with the account you sign in to Cockpit with:
+One command installs or updates all seven plugins (Media Manager, Storage Console, Cloud Sync, Webhooks, Scheduled Tasks, Network and Updates) from their latest releases on Debian or Ubuntu. Replace `yourname` with the account you sign in to Cockpit with:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-updates/main/install-all.sh | sudo sh -s -- --user yourname
@@ -57,7 +63,7 @@ Options go after `--user yourname`: `--only media-manager,cloud-sync` or `--skip
 
 ## Local installation
 
-Install, update and remove Settings like the other plugins: from **Plugins**, or with `install-all.sh` above. To install Settings on its own:
+Install, update and remove Updates like the other plugins: from **Plugins**, or with `install-all.sh` above. To install Updates on its own:
 
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-updates/releases/latest/download/install.sh | sh

@@ -373,7 +373,7 @@ clean_version() { tr -cd '0-9.' | head -c 32; }
 folder_version() { # package-id folder
     case "$1" in
         storage-console) sed -n 's/^const STORAGE_CONSOLE_VERSION = "\([0-9.]*\)";$/\1/p' "$2/app.js" 2>/dev/null | head -n 1 | clean_version ;;
-        disk-usage) head -n 1 "$(realpath "$2" 2>/dev/null)/../VERSION" 2>/dev/null | clean_version ;;
+        cockpit-media-manager|disk-usage) head -n 1 "$(realpath "$2" 2>/dev/null)/../VERSION" 2>/dev/null | clean_version ;;
         *) head -n 1 "$2/VERSION" 2>/dev/null | clean_version ;;
     esac
 }
@@ -387,7 +387,7 @@ source_version() { # plugin source-folder
 }
 
 package_id() {
-    case "$1" in media-manager) echo disk-usage ;; updates) echo cockpit-updates ;; network) echo cockpit-network ;;
+    case "$1" in media-manager) echo cockpit-media-manager ;; updates) echo cockpit-updates ;; network) echo cockpit-network ;;
         scheduled-tasks) echo cockpit-scheduled-tasks ;; webhooks) echo cockpit-webhooks ;; *) echo "$1" ;; esac
 }
 
@@ -412,7 +412,7 @@ loaded_folder() { # package-id
 # in the account's own Cockpit folder would hide them, so it is moved to NAME-backups.
 unshadow() { # plugin
     case "$1" in
-        media-manager) names="disk-usage cockpit-plugins" ;;
+        media-manager) names="cockpit-media-manager disk-usage cockpit-plugins" ;;
         storage-console) names="storage-console" ;;
         *) return 0 ;;
     esac
@@ -477,22 +477,22 @@ from_source() { # plugin source-folder version
         storage-console)
             storage_console_from_source "$2" "$3" || return 1 ;;
         cloud-sync)
-            stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js cockpit-kit.css app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner || return 1
+            stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
         updates)
-            stage_files "$2" "$TMP/updates-stage" cockpit-kit.js plugin-update.js cockpit-kit.css app.js system.js app.css index.html manifest.json README.md VERSION cockpit-updates-runner cockpit-notify || return 1
+            stage_files "$2" "$TMP/updates-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css app.js system.js app.css index.html manifest.json README.md VERSION cockpit-updates-runner cockpit-notify || return 1
             if [ -d "$2/redirect" ]; then stage_files "$2/redirect" "$TMP/updates-stage/redirect" manifest.json index.html plugins.html settings.html updates.html logs.html redirect.js redirect.css || return 1; fi
             finish_updates "$TMP/updates-stage" ;;
         webhooks)
-            stage_files "$2" "$TMP/webhooks-stage" cockpit-kit.js plugin-update.js cockpit-kit.css webhooks-system.js app.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/webhooks-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css webhooks-system.js app.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-webhooks-runner || return 1
             finish_webhooks "$TMP/webhooks-stage" ;;
         scheduled-tasks)
-            stage_files "$2" "$TMP/scheduled-tasks-stage" cockpit-kit.js plugin-update.js cockpit-kit.css tasks-system.js app.js app.css index.html webhooks.html manifest.json \
+            stage_files "$2" "$TMP/scheduled-tasks-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css tasks-system.js app.js app.css index.html webhooks.html manifest.json \
                 README.md VERSION LICENSE cockpit-scheduled-tasks-runner || return 1
             finish_scheduled_tasks "$TMP/scheduled-tasks-stage" ;;
         network)
-            stage_files "$2" "$TMP/network-stage" cockpit-kit.js plugin-update.js cockpit-kit.css ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/network-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-network-runner || return 1
             finish_network "$TMP/network-stage" ;;
     esac
@@ -534,7 +534,8 @@ remove_plugin() { # plugin
             for path in "$ROOT/opt/cockpit-media-manager" "$ROOT/usr/local/sbin/cockpit-media-manager-update"; do
                 if [ -e "$path" ] || [ -L "$path" ]; then rm -rf -- "$path"; say "  deleted $path"; fi
             done
-            delete_from_account disk-usage && delete_from_account cockpit-plugins || return 1
+            delete_from_account cockpit-media-manager && delete_from_account disk-usage && delete_from_account cockpit-plugins || return 1
+            forget_override cockpit-media-manager
             forget_override disk-usage
             say "  Media Manager's settings (/etc/cockpit-media-manager), saved connections and your media are kept." ;;
         storage-console)
