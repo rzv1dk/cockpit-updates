@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.14.1";
+const VERSION = "0.14.2";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -101,7 +101,7 @@ async function refresh() {
     if (state.admin !== true) { render(); return }
     try {
         state.data = await SYS.status(); state.error = "";
-        if (state.data.running && !state.installRun && state.data.version === VERSION) void followJob(jobTitle(state.data.running), 0, state.data.running);
+        if (state.data.running && !state.installRun && state.data.version === VERSION) void followJob(jobTitle(state.data.running), null, state.data.running);
         if (state.page === "settings" && !state.notify && !state.notifyBusy) void loadNotify();
         const marker = (state.data.history || []).find(r => ["update", "upgrade", "scheduled", "preflight", "release"].includes(r.action));
         const signature = marker ? `${marker.id}:${marker.status}` : "";
@@ -158,10 +158,10 @@ function releaseStart(data) {
     ];
     modal("Confirm Ubuntu release upgrade", content, "Start release upgrade", async () => {
         if (!form.backup || !form.consequences || form.typed !== target) throw new Error("Confirm both warnings and type the target release exactly.");
-        const since = Date.now();
+        const before = jobIds(await SYS.status());
         await SYS.start("release", target);
         toast("Release upgrade started. Keep console access available.");
-        void followJob(`Release upgrade to Ubuntu ${target}`, since);
+        void followJob(`Release upgrade to Ubuntu ${target}`, before);
     });
 }
 function showLog(entry) {
@@ -893,7 +893,8 @@ function scrollJobLog() {
 const jobTitle = r => `${ACTION_NAMES[r.action] || r.action}${r.target ? `: ${r.target}` : ""}`;
 /* Follow a helper job: wait for it to appear (it starts a moment after systemd-run returns),
    then show its log until it finishes, and its result. */
-async function followJob(title, since = 0, known = null) {
+const jobIds = d => new Set([...(d?.history || []).map(r => r.id), ...(d?.running ? [d.running.id] : [])]);
+async function followJob(title, before = null, known = null) {
     if (state.installRun?.running) return;
     const run = state.installRun = { title, output: "", running: true, ok: null, doneText: "Finished", job: known?.id || null };
     render();
@@ -904,7 +905,8 @@ async function followJob(title, since = 0, known = null) {
             const d = await SYS.status();
             state.data = d;
             if (!run.job) {
-                const fresh = d.running || (d.history || []).find(r => r.started * 1000 >= since - 2000);
+                /* The new job is the record that wasn't there before it was started: no clocks compared. */
+                const fresh = [...(d.running ? [d.running] : []), ...(d.history || [])].find(r => !before || !before.has(r.id));
                 if (fresh) run.job = fresh.id;
                 else if (Date.now() - started > 30000) throw new Error("The job didn't start. Its record, if any, is under Logs.");
             }
@@ -929,12 +931,12 @@ async function followJob(title, since = 0, known = null) {
 }
 /* Start a helper job and show its output here. */
 async function startJob(action, target, title) {
-    const since = Date.now();
+    let before;
     state.busy = true; render();
-    try { await SYS.start(action, target) }
+    try { before = jobIds(await SYS.status()); await SYS.start(action, target) }
     catch (e) { toast(e.message, true); return }
     finally { state.busy = false }
-    void followJob(title || jobTitle({ action, target }), since);
+    void followJob(title || jobTitle({ action, target }), before);
 }
 /* Other GitHub plugins: repositories the viewer chooses to watch. Saved in this browser
    under the same key as the Media Manager Plugins page, so both show the same list. */

@@ -115,7 +115,7 @@ window.stubSpawn = (argv, input) => {
     if (argv[0] === "systemd-run") {
         window.startedJob = argv.slice(-3);
         const [action, target] = argv.slice(argv.indexOf("/usr/local/sbin/cockpit-updates-runner") + 1);
-        STATUS.running = {id: "20261219T060000Z-cccccccc", action, ...(target ? {target} : {}), started: Math.floor(Date.now() / 1000), status: "running"};
+        STATUS.running = {id: "20261219T060000Z-cccccccc", action, ...(target ? {target} : {}), started: "2026-12-19T06:00:00+00:00", status: "running"};
         window.jobPolls = 0;
         return "";
     }
@@ -124,7 +124,7 @@ window.stubSpawn = (argv, input) => {
     if (runner >= 0) {
         const [command, arg] = argv.slice(runner + 1);
         if (command === "status") {
-            if (STATUS.running && ++window.jobPolls >= 3) {
+            if (STATUS.running && ++window.jobPolls >= (window.quickJob ? 1 : 3)) {
                 STATUS.history.unshift({...STATUS.running, status: "ok", finished: Math.floor(Date.now() / 1000), user: "tester"});
                 STATUS.running = null;
             }
@@ -333,6 +333,7 @@ with tempfile.TemporaryDirectory() as folder:
         page.click(".panel:has-text('Updating Emby Server') button:text-is('Close')")
         # Package updates use the same panel.
         page.goto(f"{base}?n=44#/updates")
+        page.evaluate("window.quickJob = true")  # finished before the page first looks: still found, by its new record
         page.click("button:text-is('Preview available updates')")
         page.wait_for_selector(".panel:has-text('Preview updates') .badge:has-text('Finished')", timeout=15000)
         # Security updates come first and are marked; a restart window can be set.
