@@ -7,5 +7,5 @@ The files every plugin in this collection carries, so they look and behave the s
 
 This folder is the master copy. Each plugin keeps an identical copy next to its own scripts and a copy of
 `kit.sha256`. Its release workflow fails if its copy was changed without updating `kit.sha256`, and warns when
-the master copy here is newer. To change the kit, change it here, run `sha256sum cockpit-kit.js plugin-update.js > kit.sha256`,
-then copy all three files into each plugin.
+the master copy here is newer. To change the kit, change it here, run `sha256sum cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css > kit.sha256`,
+then copy all five files into each plugin.

@@ -53,6 +53,7 @@ jobs:
           python3 tests/logs.test.py
           python3 tests/notify.test.py
           node tests/settings.test.js
+          node tests/plugin-update.test.js
           sudo python3 tests/install-all.test.py
           sudo python3 tests/pages.test.py
       - name: Browser tests
