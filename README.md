@@ -67,7 +67,7 @@ Scheduled tasks and failure alerts moved to the **Scheduled Tasks** plugin ([coc
 
 ## Firewall and web ports
 
-The firewall, and using Cockpit on the standard web ports (80 and 443), moved to **Network** ([cockpit-network](https://github.com/rzv1dk/cockpit-network)) in 0.6.0, with network status and usage, port forwarding, proxies and Tailscale. Installing Network moves the firewall rules and an existing web ports redirect over unchanged. Old links to Settings' Firewall page point there.
+The firewall, and using Cockpit on the standard web ports (80 and 443), moved to **Network** ([cockpit-network](https://github.com/rzv1dk/cockpit-network)) in 0.6.0, with network status and usage, port forwarding, proxies and Tailscale. Installing Network moves the firewall rules and an existing web ports redirect over unchanged. From Network 1.8.0 and Security 0.3.0, the firewall is managed in **Security** ([cockpit-security](https://github.com/rzv1dk/cockpit-security)), which moves Network's rules over unchanged; Network shows it read only, and keeps port forwarding, proxies and the web ports redirect. Old links to the Firewall page, the firewall-off alert and **Open Firewall** in Logs point to Security.
 
 ## Safety and limitations
 

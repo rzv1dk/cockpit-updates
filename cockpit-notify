@@ -50,7 +50,7 @@ EVENTS = {
     "media": ("Media Manager", ["cockpit-media-*.service"]),
     "updates": ("Updates", []),       # failed package updates and release upgrades, from Updates' records
     "storage": ("Storage Console", []),  # the host health report: pools, disks and SMART
-    "firewall": ("Network", []),      # the firewall being turned off
+    "firewall": ("Security", []),     # the firewall being turned off (managed in Security from Network 1.8.0)
     "stale-backups": ("Backups overdue", []),  # a scheduled Cloud Sync job with no successful run for N days
     "disk": ("Disk space", []),                # a filesystem fuller than N percent
     "restart": ("Restart needed", []),         # updates need a restart
@@ -512,7 +512,7 @@ def watch():
     if s["events"]["firewall"]:
         on = firewall_enabled()
         if on is False and state.get("firewall") is True:
-            messages.append((f"Firewall turned off on {host()}", f"The ufw firewall on {host()} is no longer enabled. See Network > Firewall in Cockpit."))
+            messages.append((f"Firewall turned off on {host()}", f"The ufw firewall on {host()} is no longer enabled. See Security > Firewall in Cockpit."))
         if on is not None:
             state["firewall"] = on
     limits = s["limits"]

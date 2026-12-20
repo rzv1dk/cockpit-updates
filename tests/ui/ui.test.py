@@ -110,7 +110,7 @@ const RUNS = [{id: "a".repeat(32), start: NOW - 80000, end: NOW - 79990, result:
               {id: "b".repeat(32), start: NOW - 166400, end: NOW - 162800, result: "timeout", exit: null, lines: 9}];
 const NOTIFY = {enabled: false, url: "", hasToken: false, version: "1.0.0", lastSent: null, lastError: null,
     events: {tasks: true, webhooks: true, backups: true, media: true, updates: true, storage: true, firewall: true, "stale-backups": true, disk: true, restart: true, certificates: true, "plugin-updates": true},
-    labels: {tasks: "Scheduled Tasks", webhooks: "Webhooks", backups: "Cloud Sync", media: "Media Manager", updates: "Updates", storage: "Storage Console", firewall: "Network",
+    labels: {tasks: "Scheduled Tasks", webhooks: "Webhooks", backups: "Cloud Sync", media: "Media Manager", updates: "Updates", storage: "Storage Console", firewall: "Security",
              "stale-backups": "Backups overdue", disk: "Disk space", restart: "Restart needed", certificates: "Certificates", "plugin-updates": "Plugin updates"},
     limits: {backupDays: 3, diskPercent: 90, certDays: 14}};
 window.stubSpawn = (argv, input) => {
@@ -275,11 +275,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".pu button:text-is('Update now')").count() == 0
         page.click("button:text-is('See failed tasks')")
         assert page.evaluate("window.jumped") == "/cockpit-scheduled-tasks"
-        # The firewall is in Network now: an old link explains that and opens it.
+        # The firewall is in Security now: an old link explains that and opens it.
         assert page.locator(".sidebar a[href='#/firewall']").count() == 0
         page.goto(f"{base}?n=70#/firewall")
-        page.click("button:text-is('Open Network')")
-        assert page.evaluate("window.jumped") == "/cockpit-network/firewall"
+        page.click("button:text-is('Open Security')")
+        assert page.evaluate("window.jumped") == "/cockpit-security/firewall"
         page.goto(f"{base}?n=71#/settings")
         # Notifications: one address for every plugin, the token never shown, and a test message.
         page.wait_for_selector(".panel:has-text('Notifications') input[aria-label='Send to']", timeout=10000)
@@ -309,7 +309,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".feed-table tbody tr.feed-row").count() == 1
         page.click(".feed-row:has-text('Blocked TCP')")
         page.click(".feed-detail button:text-is('Open Firewall')")
-        assert page.evaluate("window.jumped") == "/cockpit-network/firewall"
+        assert page.evaluate("window.jumped") == "/cockpit-security/firewall"
         page.select_option("select[aria-label='Source']", "all")
         page.fill("input[aria-label='Search logs']", "broke")
         assert page.locator(".feed-table tbody tr.feed-row").count() == 1

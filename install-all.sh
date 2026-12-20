@@ -529,7 +529,7 @@ from_source() { # plugin source-folder version
                 README.md VERSION LICENSE cockpit-network-runner || return 1
             finish_network "$TMP/network-stage" ;;
         security)
-            stage_files "$2" "$TMP/security-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css sec.js app.js pages.js app.css index.html manifest.json \
+            stage_files "$2" "$TMP/security-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css sec.js app.js pages.js firewall.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-security-runner || return 1
             finish_security "$TMP/security-stage" ;;
     esac

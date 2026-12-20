@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.16.5";
+const VERSION = "0.16.6";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -538,7 +538,7 @@ function logsPage(d) {
                 h("pre", { class: "install-log" }, [e.title, e.message, e.unit ? `Unit: ${e.unit}` : ""].filter(Boolean).join("\n")),
                 h("div", { class: "toolbar" },
                     e.ref && e.ref.status !== "skipped" ? button("View the full log", () => showLog(e.ref)) : null,
-                    e.source === "firewall" && e.port ? button("Open Firewall", () => openNetwork("firewall")) : null,
+                    e.source === "firewall" && e.port ? button("Open Firewall", () => openSecurityFirewall()) : null,
                     e.source === "tasks" && e.title.startsWith("Webhook") ? button("Open Webhooks", () => openScheduledTasks("webhooks")) : null,
                     e.source === "tasks" && e.title.startsWith("Task") ? button("Open Scheduled Tasks", () => openScheduledTasks()) : null))) : null];
     };
@@ -714,14 +714,15 @@ function movedPage(which) {
                 button("Install from Plugins", () => cockpit.location.go(["plugins"]))))];
 }
 
-/* ---------- The firewall, port forwarding and proxies are in Network ---------- */
-const NETWORK = "/cockpit-network";
-const openNetwork = page => cockpit.jump(`${NETWORK}/${page}`);
+/* Port forwarding and proxies are in Network. */
+const openNetwork = page => cockpit.jump(`/cockpit-network/${page}`);
+/* ---------- The firewall is in Security (it was here, then in Network up to 1.7) ---------- */
+const openSecurityFirewall = () => cockpit.jump("/cockpit-security/firewall");
 function firewallMovedPage() {
     return [title("Firewall", "The firewall has moved."),
-        panel("The firewall is in Network",
-            h("p", {}, "Firewall rules, port forwarding, proxies, network status and Tailscale are together in Network. Installing it moves the rules from here over unchanged."),
-            h("div", { class: "toolbar" }, button("Open Network", () => openNetwork("firewall"), { kind: "primary" }),
+        panel("The firewall is in Security",
+            h("p", {}, "Firewall rules are managed in Security, with the server's other lockdown checks and controls. Installing it moves the rules over unchanged; Network shows them read only."),
+            h("div", { class: "toolbar" }, button("Open Security", openSecurityFirewall, { kind: "primary" }),
                 button("Install from Plugins", () => cockpit.location.go(["plugins"]))))];
 }
 
@@ -755,8 +756,8 @@ const REMOVE_NOTES = {
     "cloud-sync": "Its pages and their update backups are deleted. Its jobs, schedules, credentials and job runner are kept, so scheduled jobs keep running.",
     "scheduled-tasks": "Its page and helper are deleted. Tasks keep running; failure alerts, which need its helper, are turned off. Its settings and logs are kept in /etc/cockpit-scheduled-tasks and /var/log/cockpit-scheduled-tasks.",
     "webhooks": "Its page and helper are deleted, and the listener is turned off, so webhook links stop answering. Webhooks' settings and logs are kept in /etc/cockpit-webhooks and /var/log/cockpit-webhooks.",
-    "network": "Its pages and helper are deleted. The firewall, port forwarding, proxies and Tailscale keep running as they are, and their settings are kept in /etc/cockpit-network.",
-    "security": "Its page and helper are deleted. Nothing on the server is changed, and its logs are kept in /var/log/cockpit-security.",
+    "network": "Its pages and helper are deleted. Port forwarding, proxies and Tailscale keep running as they are, and their settings are kept in /etc/cockpit-network.",
+    "security": "Its pages and helper are deleted. Nothing on the server is changed: controls you applied and the firewall stay as they are, the firewall rules are kept in /etc/cockpit-security, and its logs in /var/log/cockpit-security.",
     "settings": "Its pages, helper and daily update schedule are deleted, and this page closes. Its logs and settings are kept. To get it back, run the installer from the command line.",
 };
 

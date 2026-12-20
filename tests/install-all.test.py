@@ -84,7 +84,7 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
             "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "ts.js": "//", "network.js": "//", "tests/x.js": "//",
             "cockpit-network-runner": "#!/usr/bin/python3\n"})
         archive(base / "cockpit-security/source.tar.gz", "cockpit-security-main", {
-            "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "sec.js": "//", "pages.js": "//", "tests/x.py": "#",
+            "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "sec.js": "//", "pages.js": "//", "firewall.js": "//", "tests/x.py": "#",
             "cockpit-security-runner": "#!/usr/bin/python3\n"})
     if release:
         tag = f"v{release}"
@@ -119,7 +119,7 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
         sums(nc, f"cockpit-network-{tag}.tar.gz")
         se = base / "cockpit-security"
         archive(se / f"cockpit-security-{tag}.tar.gz", "cockpit-security",
-                {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "sec.js": "//", "cockpit-security-runner": "#!/usr/bin/python3\n"})
+                {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "sec.js": "//", "firewall.js": "//", "cockpit-security-runner": "#!/usr/bin/python3\n"})
         sums(se, f"cockpit-security-{tag}.tar.gz")
         for repo in skip_assets:
             for asset in (base / repo).iterdir():
@@ -213,7 +213,7 @@ try:
         st_runner = root / "usr/local/sbin/cockpit-scheduled-tasks-runner"
         assert st_runner.stat().st_mode & 0o777 == 0o755 and (data / "cockpit-scheduled-tasks/webhooks.html").exists()
         sec_runner = root / "usr/local/sbin/cockpit-security-runner"
-        assert sec_runner.stat().st_mode & 0o777 == 0o755 and (data / "cockpit-security/sec.js").exists() and not (data / "cockpit-security/cockpit-security-runner").exists()
+        assert sec_runner.stat().st_mode & 0o777 == 0o755 and (data / "cockpit-security/sec.js").exists() and (data / "cockpit-security/firewall.js").exists() and not (data / "cockpit-security/cockpit-security-runner").exists()
         for path in (data / "cloud-sync", data / "cloud-sync/app.js", data / "cockpit-updates"):
             assert path.stat().st_uid == pwd.getpwnam(USER).pw_uid, f"{path} must belong to the user"
 
