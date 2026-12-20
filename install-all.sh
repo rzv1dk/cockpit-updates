@@ -461,6 +461,17 @@ unshadow() { # plugin
     done
 }
 
+# A plugin's page from the code: every .js, .css and .html file at the top of the repository (so a
+# file a plugin adds is never left out), plus its manifest, notes and the extra files named.
+stage_page() { # from-folder to-folder extra-files...
+    from=$1 to=$2; shift 2
+    set -- "$@" manifest.json README.md VERSION LICENSE
+    for file in "$from"/*.js "$from"/*.css "$from"/*.html; do
+        [ -f "$file" ] && set -- "$@" "${file##*/}"
+    done
+    stage_files "$from" "$to" "$@"
+}
+
 stage_files() { # from-folder to-folder files...
     from=$1 to=$2; shift 2
     mkdir -p "$to" || return 1
@@ -510,27 +521,23 @@ from_source() { # plugin source-folder version
         storage-console)
             storage_console_from_source "$2" "$3" || return 1 ;;
         cloud-sync)
-            stage_files "$2" "$TMP/cloud-sync-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner || return 1
+            stage_page "$2" "$TMP/cloud-sync-stage" cockpit-cloud-sync-runner || return 1
             finish_cloud_sync "$TMP/cloud-sync-stage" ;;
         updates)
-            stage_files "$2" "$TMP/updates-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css app.js system.js app.css index.html manifest.json README.md VERSION cockpit-updates-runner cockpit-notify || return 1
+            stage_page "$2" "$TMP/updates-stage" cockpit-updates-runner cockpit-notify || return 1
             if [ -d "$2/redirect" ]; then stage_files "$2/redirect" "$TMP/updates-stage/redirect" manifest.json index.html plugins.html settings.html updates.html logs.html redirect.js redirect.css || return 1; fi
             finish_updates "$TMP/updates-stage" ;;
         webhooks)
-            stage_files "$2" "$TMP/webhooks-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css webhooks-system.js app.js app.css index.html manifest.json \
-                README.md VERSION LICENSE cockpit-webhooks-runner || return 1
+            stage_page "$2" "$TMP/webhooks-stage" cockpit-webhooks-runner || return 1
             finish_webhooks "$TMP/webhooks-stage" ;;
         scheduled-tasks)
-            stage_files "$2" "$TMP/scheduled-tasks-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css tasks-system.js app.js app.css index.html webhooks.html manifest.json \
-                README.md VERSION LICENSE cockpit-scheduled-tasks-runner || return 1
+            stage_page "$2" "$TMP/scheduled-tasks-stage" cockpit-scheduled-tasks-runner || return 1
             finish_scheduled_tasks "$TMP/scheduled-tasks-stage" ;;
         network)
-            stage_files "$2" "$TMP/network-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
-                README.md VERSION LICENSE cockpit-network-runner || return 1
+            stage_page "$2" "$TMP/network-stage" cockpit-network-runner || return 1
             finish_network "$TMP/network-stage" ;;
         security)
-            stage_files "$2" "$TMP/security-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css sec.js app.js pages.js firewall.js app.css index.html manifest.json \
-                README.md VERSION LICENSE cockpit-security-runner || return 1
+            stage_page "$2" "$TMP/security-stage" cockpit-security-runner || return 1
             finish_security "$TMP/security-stage" ;;
     esac
 }

@@ -85,6 +85,7 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
             "cockpit-network-runner": "#!/usr/bin/python3\n"})
         archive(base / "cockpit-security/source.tar.gz", "cockpit-security-main", {
             "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "sec.js": "//", "pages.js": "//", "firewall.js": "//", "tests/x.py": "#",
+            "added-later.js": "//", "added-later.css": "/**/",
             "cockpit-security-runner": "#!/usr/bin/python3\n"})
     if release:
         tag = f"v{release}"
@@ -236,6 +237,8 @@ try:
         assert not (data / "cloud-sync/tests").exists() and not (data / "cockpit-updates/test-runner.py").exists(), "only plugin files"
         assert (data / "cockpit-network/network.js").exists() and not (data / "cockpit-network/tests").exists()
         assert (data / "cockpit-security/pages.js").exists() and not (data / "cockpit-security/tests").exists()
+        # A file a plugin adds is installed from the code without this installer naming it.
+        assert (data / "cockpit-security/added-later.js").exists() and (data / "cockpit-security/added-later.css").exists()
         # The installer keeps a root-owned copy of itself for Settings' Update all button.
         helper = root / "usr/local/sbin/cockpit-plugins-update"
         assert helper.read_text() == "#!/bin/sh\n# main 1.1.0\n" and helper.stat().st_mode & 0o777 == 0o755
