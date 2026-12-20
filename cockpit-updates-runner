@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.16.3"
+VERSION = "0.16.4"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -1646,7 +1646,7 @@ COLLECTION = {"storage-console": "storage-console", "cloud-sync": "cloud-sync", 
               "cockpit-system": "updates",
               "cockpit-media-manager": "media-manager", "disk-usage": "media-manager", "cockpit-plugins": "media-manager",
               "cockpit-network": "network", "tailscale": "network", "cockpit-scheduled-tasks": "scheduled-tasks",
-              "cockpit-webhooks": "webhooks"}
+              "cockpit-webhooks": "webhooks", "cockpit-security": "security"}
 PAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 OVERRIDES = Path("/etc/cockpit")
 OVERRIDE_BACKUPS = STATE / "page-overrides"
@@ -2011,7 +2011,7 @@ WEBHOOKS_LOGS = Path("/var/log/cockpit-webhooks")
 # Every plugin's change records, shown together in Logs under the plugin's name.
 PLUGIN_LOGS = {NETWORK_LOGS: "Network", SCHEDULED_TASKS_LOGS: "Scheduled Tasks", WEBHOOKS_LOGS: "Webhooks",
                Path("/var/log/cockpit-storage-console"): "Storage Console", Path("/var/log/cockpit-cloud-sync"): "Cloud Sync",
-               Path("/var/log/cockpit-media-manager"): "Media Manager"}
+               Path("/var/log/cockpit-media-manager"): "Media Manager", Path("/var/log/cockpit-security"): "Security"}
 
 
 def tool(argv, text=None, timeout=30):

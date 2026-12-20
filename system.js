@@ -87,6 +87,8 @@ const SYS = (() => {
           versionFile: "VERSION", installer: "webhooks" },
         { id: "cockpit-network", name: "Network", repo: "rzv1dk/cockpit-network", open: "/cockpit-network/status",
           versionFile: "VERSION", installer: "network" },
+        { id: "cockpit-security", name: "Security", repo: "rzv1dk/cockpit-security", open: "/cockpit-security/overview",
+          versionFile: "VERSION", installer: "security" },
     ];
     const INSTALL_ALL = "/usr/local/sbin/cockpit-plugins-update";
     const accountName = user => {

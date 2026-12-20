@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.16.3";
+const VERSION = "0.16.4";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -732,6 +732,7 @@ const REMOVE_NOTES = {
     "scheduled-tasks": "Its page and helper are deleted. Tasks keep running; failure alerts, which need its helper, are turned off. Its settings and logs are kept in /etc/cockpit-scheduled-tasks and /var/log/cockpit-scheduled-tasks.",
     "webhooks": "Its page and helper are deleted, and the listener is turned off, so webhook links stop answering. Webhooks' settings and logs are kept in /etc/cockpit-webhooks and /var/log/cockpit-webhooks.",
     "network": "Its pages and helper are deleted. The firewall, port forwarding, proxies and Tailscale keep running as they are, and their settings are kept in /etc/cockpit-network.",
+    "security": "Its page and helper are deleted. Nothing on the server is changed, and its logs are kept in /var/log/cockpit-security.",
     "settings": "Its pages, helper and daily update schedule are deleted, and this page closes. Its logs and settings are kept. To get it back, run the installer from the command line.",
 };
 

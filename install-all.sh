@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update the Cockpit plugins from their latest GitHub releases:
-# Media Manager, Storage Console, Cloud Sync, Webhooks, Scheduled Tasks, Network (with Tailscale) and Settings. Running it again updates
+# Media Manager, Storage Console, Cloud Sync, Webhooks, Scheduled Tasks, Network (with Tailscale), Security and Updates. Running it again updates
 # whatever is out of date; settings, jobs, media and logs are never touched.
 #
 #   curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-updates/main/install-all.sh | sudo sh -s -- --user NAME
@@ -8,7 +8,7 @@
 # --user NAME   the Cockpit account you sign in with (default: the sudo user). Cloud Sync
 #               and Settings are installed for this account; Media Manager's background
 #               services run as it.
-# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,webhooks,scheduled-tasks,network,updates
+# --only LIST   only these, comma separated: media-manager,storage-console,cloud-sync,webhooks,scheduled-tasks,network,security,updates
 #               (old names still work: settings and system for updates, tailscale for network)
 # --skip LIST   all except these
 # --no-deps     don't install packages with apt (Cockpit, Python, ffmpeg and so on)
@@ -24,7 +24,7 @@ set -eu
 umask 022
 
 OWNER="rzv1dk"
-ALL="media-manager storage-console cloud-sync webhooks scheduled-tasks network updates"
+ALL="media-manager storage-console cloud-sync webhooks scheduled-tasks network security updates"
 user="${SUDO_USER:-}" only="" skip="" deps=1 remove=""
 # Test hooks only: read releases from a local folder and install under a prefix.
 RELEASES="${INSTALL_ALL_TEST_RELEASES:-}"
@@ -312,6 +312,27 @@ finish_network() {
     fi
 }
 
+do_security() {
+    tag=$1
+    per_user_archive cockpit-security "$tag" "cockpit-security-$tag.tar.gz" cockpit-security || return
+    finish_security "$TMP/cockpit-security/x/cockpit-security"
+}
+
+# Security checks how well the server is locked down: its page goes in the account, its root helper in /usr/local/sbin.
+finish_security() {
+    stage=$1
+    [ -f "$stage/cockpit-security-runner" ] || { say "  cockpit-security-runner is missing"; return 1; }
+    mv "$stage/cockpit-security-runner" "$TMP/security-runner" || return 1
+    user_install "$stage" cockpit-security || return 1
+    install -d -m 0755 "$ROOT/usr/local/sbin" || return 1
+    install -m 0755 "$TMP/security-runner" "$ROOT/usr/local/sbin/cockpit-security-runner.new" || return 1
+    if [ -z "$ROOT" ]; then chown root:root "$ROOT/usr/local/sbin/cockpit-security-runner.new" || return 1; fi
+    mv "$ROOT/usr/local/sbin/cockpit-security-runner.new" "$ROOT/usr/local/sbin/cockpit-security-runner" || return 1
+    if [ -z "$ROOT" ]; then
+        out=$("$ROOT/usr/local/sbin/cockpit-security-runner" migrate 2>&1) || { say "  could not prepare Security's folders: $out"; return 1; }
+    fi
+}
+
 finish_updates() {
     stage=$1
     [ -f "$stage/cockpit-updates-runner" ] || { say "  cockpit-updates-runner is missing"; return 1; }
@@ -400,7 +421,7 @@ source_version() { # plugin source-folder
 
 package_id() {
     case "$1" in media-manager) echo cockpit-media-manager ;; updates) echo cockpit-updates ;; network) echo cockpit-network ;;
-        scheduled-tasks) echo cockpit-scheduled-tasks ;; webhooks) echo cockpit-webhooks ;; *) echo "$1" ;; esac
+        scheduled-tasks) echo cockpit-scheduled-tasks ;; webhooks) echo cockpit-webhooks ;; security) echo cockpit-security ;; *) echo "$1" ;; esac
 }
 
 # Which folder Cockpit loads each package from for this account ("name path" lines).
@@ -507,6 +528,10 @@ from_source() { # plugin source-folder version
             stage_files "$2" "$TMP/network-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css ts.js net.js app.js common.js firewall.js network.js app.css index.html manifest.json \
                 README.md VERSION LICENSE cockpit-network-runner || return 1
             finish_network "$TMP/network-stage" ;;
+        security)
+            stage_files "$2" "$TMP/security-stage" cockpit-kit.js plugin-update.js cockpit-kit.css cockpit-layout.css sec.js app.js pages.js app.css index.html manifest.json \
+                README.md VERSION LICENSE cockpit-security-runner || return 1
+            finish_security "$TMP/security-stage" ;;
     esac
 }
 
@@ -597,6 +622,12 @@ remove_plugin() { # plugin
             forget_override cockpit-network
             forget_override tailscale
             say "  The firewall, port forwarding, proxies and Tailscale keep running as they are; their settings are kept in /etc/cockpit-network." ;;
+        security)
+            delete_from_account cockpit-security || return 1
+            path="$ROOT/usr/local/sbin/cockpit-security-runner"
+            if [ -e "$path" ] || [ -L "$path" ]; then rm -f -- "$path"; say "  deleted $path"; fi
+            forget_override cockpit-security
+            say "  Nothing on the server is changed. Security's logs are kept in /var/log/cockpit-security." ;;
         updates)
             delete_from_account cockpit-updates || return 1
             delete_from_account cockpit-settings || return 1
@@ -677,6 +708,7 @@ run_all() {
             webhooks) step=do_webhooks ;;
             scheduled-tasks) step=do_scheduled_tasks ;;
             network) step=do_network ;;
+            security) step=do_security ;;
         esac
         status=2
         if [ "$use" = release ]; then

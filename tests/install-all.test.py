@@ -20,7 +20,7 @@ here = Path(__file__).resolve().parents[1]
 script = here / "install-all.sh"
 assert os.geteuid() == 0, "run as root, in a disposable environment"
 USER = "ia-test-user"
-REPOS = ("cockpit-media-manager", "cockpit-storage-console", "cockpit-cloud-sync", "cockpit-updates", "cockpit-network", "cockpit-scheduled-tasks", "cockpit-webhooks")
+REPOS = ("cockpit-media-manager", "cockpit-storage-console", "cockpit-cloud-sync", "cockpit-updates", "cockpit-network", "cockpit-scheduled-tasks", "cockpit-webhooks", "cockpit-security")
 
 
 def archive(path, top, files, extra=None):
@@ -83,6 +83,9 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
         archive(base / "cockpit-network/source.tar.gz", "cockpit-network-main", {
             "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "ts.js": "//", "network.js": "//", "tests/x.js": "//",
             "cockpit-network-runner": "#!/usr/bin/python3\n"})
+        archive(base / "cockpit-security/source.tar.gz", "cockpit-security-main", {
+            "manifest.json": "{}", "VERSION": f"{code}\n", "app.js": "//", "sec.js": "//", "pages.js": "//", "tests/x.py": "#",
+            "cockpit-security-runner": "#!/usr/bin/python3\n"})
     if release:
         tag = f"v{release}"
         for repo in REPOS:
@@ -114,6 +117,10 @@ def publish(base, release=None, code=None, skip_assets=(), broken=None):
         archive(nc / f"cockpit-network-{tag}.tar.gz", "cockpit-network",
                 {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "ts.js": "//", "cockpit-network-runner": "#!/usr/bin/python3\n"})
         sums(nc, f"cockpit-network-{tag}.tar.gz")
+        se = base / "cockpit-security"
+        archive(se / f"cockpit-security-{tag}.tar.gz", "cockpit-security",
+                {"manifest.json": "{}", "VERSION": f"{release}\n", "app.js": "//", "sec.js": "//", "cockpit-security-runner": "#!/usr/bin/python3\n"})
+        sums(se, f"cockpit-security-{tag}.tar.gz")
         for repo in skip_assets:
             for asset in (base / repo).iterdir():
                 if asset.name not in ("latest", "source.tar.gz"):
@@ -165,7 +172,7 @@ try:
         root.mkdir()
         os.chmod(folder, 0o755)
         runner = root / "usr/local/sbin/cockpit-updates-runner"
-        everything = {"media-manager", "storage-console", "cloud-sync", "updates", "network", "scheduled-tasks", "webhooks"}
+        everything = {"media-manager", "storage-console", "cloud-sync", "updates", "network", "security", "scheduled-tasks", "webhooks"}
 
         # Settings was called System: an old copy, helper and schedule are left from it.
         old_copy = data / "cockpit-system"
@@ -205,12 +212,14 @@ try:
         assert wh_runner.stat().st_mode & 0o777 == 0o755 and not (data / "cockpit-webhooks/cockpit-webhooks-runner").exists()
         st_runner = root / "usr/local/sbin/cockpit-scheduled-tasks-runner"
         assert st_runner.stat().st_mode & 0o777 == 0o755 and (data / "cockpit-scheduled-tasks/webhooks.html").exists()
+        sec_runner = root / "usr/local/sbin/cockpit-security-runner"
+        assert sec_runner.stat().st_mode & 0o777 == 0o755 and (data / "cockpit-security/sec.js").exists() and not (data / "cockpit-security/cockpit-security-runner").exists()
         for path in (data / "cloud-sync", data / "cloud-sync/app.js", data / "cockpit-updates"):
             assert path.stat().st_uid == pwd.getpwnam(USER).pw_uid, f"{path} must belong to the user"
 
         # Running again changes nothing.
         again = run(base, root, "--user", USER)
-        assert again.returncode == 0 and again.calls == [] and again.stdout.count("already up to date") == 7, again.stdout
+        assert again.returncode == 0 and again.calls == [] and again.stdout.count("already up to date") == 8, again.stdout
 
         # A copy missing a file its page loads (left by an older installer) is installed again, though its version is current.
         (data / "cockpit-network/index.html").write_text('<link rel="stylesheet" href="cockpit-layout.css">\n<script src="../base1/cockpit.js"></script>\n<script defer src="app.js"></script>\n')
@@ -221,11 +230,12 @@ try:
         publish(base, release="1.0.0", code="1.1.0")
         newer = run(base, root, "--user", USER)
         assert newer.returncode == 0, newer.stdout + newer.stderr
-        assert newer.stdout.count("installing 1.1.0 from the main branch") == 7, newer.stdout
+        assert newer.stdout.count("installing 1.1.0 from the main branch") == 8, newer.stdout
         assert loads(newer) == dict.fromkeys(everything, "1.1.0"), newer.stdout
         assert newer.calls[0].startswith(f"media-manager-source --user {USER} --from ") and newer.calls[1] == "storage-console-source "
         assert not (data / "cloud-sync/tests").exists() and not (data / "cockpit-updates/test-runner.py").exists(), "only plugin files"
         assert (data / "cockpit-network/network.js").exists() and not (data / "cockpit-network/tests").exists()
+        assert (data / "cockpit-security/pages.js").exists() and not (data / "cockpit-security/tests").exists()
         # The installer keeps a root-owned copy of itself for Settings' Update all button.
         helper = root / "usr/local/sbin/cockpit-plugins-update"
         assert helper.read_text() == "#!/bin/sh\n# main 1.1.0\n" and helper.stat().st_mode & 0o777 == 0o755
@@ -352,20 +362,20 @@ try:
         assert "== removing network" in one.stdout and one.stdout.count("== removing") == 1, one.stdout
         assert not (data / "cockpit-network").exists() and not net_runner.exists() and (data / "cloud-sync").exists() and (data / "cockpit-updates").exists() and runner.exists()
         assert run(base, root, "--user", USER, "--only", "network").returncode == 0
-        removed = run(base, root, "--user", USER, "--remove", "media-manager,storage-console,cloud-sync,settings,network,scheduled-tasks,webhooks")
+        removed = run(base, root, "--user", USER, "--remove", "media-manager,storage-console,cloud-sync,settings,network,security,scheduled-tasks,webhooks")
         assert removed.returncode == 0, removed.stdout + removed.stderr
         assert removed.calls == [f"media-manager-uninstall --uninstall --user {USER}", "storage-console-source --uninstall"], removed.calls
         # Remove deletes: the plugins' files and their update backups, Settings' helper and schedule,
         # Media Manager's releases and update helper. Settings and data are other files and stay.
         for gone in (data / "cloud-sync", data / "cloud-sync-backups", data / "cockpit-updates", data / "cockpit-updates-backups",
-                     data / "cockpit-network", net_runner, data / "cockpit-scheduled-tasks", st_runner, data / "cockpit-webhooks", wh_runner,
+                     data / "cockpit-network", net_runner, data / "cockpit-scheduled-tasks", st_runner, data / "cockpit-webhooks", wh_runner, data / "cockpit-security", sec_runner,
                      runner, root / "opt/cockpit-media-manager"):
             assert not gone.exists() and not gone.is_symlink(), f"{gone} was not deleted"
         assert any((root / "var/log/cockpit-updates").glob("*.log")), "logs are kept"
         assert not (root / "etc/cockpit/cloud-sync.override.json").exists()
         assert (root / "etc/cockpit/storage-console.override.json").exists(), "the administrator's own override stays"
-        assert "Removed: media-manager storage-console cloud-sync webhooks scheduled-tasks network updates" in removed.stdout
-        assert any(record["action"] == "Plugins: remove media-manager, storage-console, cloud-sync, webhooks, scheduled-tasks, network, updates"
+        assert "Removed: media-manager storage-console cloud-sync webhooks scheduled-tasks network security updates" in removed.stdout
+        assert any(record["action"] == "Plugins: remove media-manager, storage-console, cloud-sync, webhooks, scheduled-tasks, network, security, updates"
                    for record, _ in run_logs(root).values())
         again = run(base, root, "--user", USER, "--remove", "cloud-sync")
         assert again.returncode == 0, "removing something already removed is fine"

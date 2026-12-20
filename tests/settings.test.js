@@ -140,7 +140,7 @@ const words=n=>Array.isArray(n)?n.flatMap(words):n instanceof N?n.children.flatM
     vm.runInContext('state.installRun=null',ctx);
     page=vm.runInContext("pluginsPage()",ctx);
     const removeButtons=nodes(page).filter(n=>n.tag==="button"&&words(n).join(" ")==="Remove");
-    assert.strictEqual(removeButtons.length,6,"Remove for each installed plugin");
+    assert.strictEqual(removeButtons.length,7,"Remove for each installed plugin");
     assert(nodes(page).some(n=>n.tag==="button"&&words(n).join(" ")==="Install"),"Install for Cloud Sync, which is missing");
     removeButtons[2].events.click();
     assert.strictEqual(captured[0],"Remove Media Manager");
