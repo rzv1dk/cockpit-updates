@@ -25,7 +25,8 @@ const STATUS = {version: "%s", os: {id: "ubuntu", version: "24.04", name: "Ubunt
     preflight: null, history: [
         {id: "20261213T020000Z-aaaaaaaa", action: "scheduled", status: "ok", started: 1765591200, finished: 1765591260, user: "tester"},
         {id: "20261212T101059Z-bbbbbbbb", action: "Plugins: install or update all", status: "error", started: 1765534259, finished: 1765534300, user: "tester"}],
-    timers: [{name: "Settings daily updates", state: "active", next: "Mon 2026-12-14 02:30"}], rebootRequired: true, restartWindow: {enabled: false, time: ""}};
+    timers: [{name: "Settings daily updates", state: "active", next: "Mon 2026-12-14 02:30"}], rebootRequired: true, restartWindow: {enabled: false, time: ""},
+    securityUpdates: {installed: false, enabled: false, lastRun: null, reboot: false, rebootTime: "", timer: "active", file: "/etc/apt/apt.conf.d/20auto-upgrades"}};
 const UPDATES = {upgraded: 2, new: 0, held: 1, security: 1, complete: true, packages: [
     {name: "openssl", installed: "3.0.13-0ubuntu3.4", candidate: "3.0.13-0ubuntu3.5", action: "upgrade", security: true},
     {name: "linux-image-generic", installed: "6.8.0-49", candidate: "6.8.0-50", action: "upgrade"},
@@ -133,6 +134,7 @@ window.stubSpawn = (argv, input) => {
             }
             return JSON.stringify(STATUS);
         }
+        if (command === "security-updates") { window.securityArgs = argv.slice(runner + 2); STATUS.securityUpdates = {...STATUS.securityUpdates, installed: true, enabled: argv[runner + 2] === "enable", lastRun: argv[runner + 2] === "enable" ? NOW : null}; return JSON.stringify(STATUS.securityUpdates); }
         if (command === "restart-window") { window.restartArgs = argv.slice(runner + 2); STATUS.restartWindow = {enabled: argv[runner + 2] === "enable", time: argv[runner + 3] || ""}; return JSON.stringify(STATUS.restartWindow); }
         if (command === "updates") return JSON.stringify(UPDATES);
         if (command === "cockpit-packages") return JSON.stringify({packages: [
@@ -373,6 +375,14 @@ with tempfile.TemporaryDirectory() as folder:
         page.fill("input[aria-label='Restart time']", "04:30")
         page.click(".panel:has-text('Restart when needed') button:text-is('Turn on')")
         page.wait_for_function("window.restartArgs && window.restartArgs[0] === 'enable' && window.restartArgs[1] === '04:30'", timeout=10000)
+        # Automatic security updates: off and not installed, then turned on (which installs unattended-upgrades).
+        panel = page.locator(".panel:has(.panel-title:has-text('Automatic security updates'))")
+        assert panel.locator(":text(\"unattended-upgrades isn't installed\")").count() == 1
+        panel.locator("button:has-text('Turn on')").click()
+        page.wait_for_function("window.securityArgs && window.securityArgs[0] === 'enable'", timeout=10000)
+        page.wait_for_selector(".panel:has(.panel-title:has-text('Automatic security updates')) .badge:has-text('On')", timeout=10000)
+        page.locator(".panel:has(.panel-title:has-text('Automatic security updates')) button:has-text('Turn off')").click()
+        page.wait_for_function("window.securityArgs && window.securityArgs[0] === 'disable'", timeout=10000)
         # Limited access: a lock screen, except for Plugins (which only reads GitHub).
         locked = browser.new_page(viewport={"width": 1280, "height": 900})
         locked.add_init_script("window.limitedAccess = true;")

@@ -466,3 +466,31 @@ probe = ("import os, runpy, sys\n"
 done = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, preexec_fn=lambda: os.umask(0))
 assert done.stdout.strip() == "0o22" and ("Invalid operation" in done.stderr or "Administrative access" in done.stderr), (done.stdout, done.stderr)
 print("Helper umask test passed.")
+
+# Automatic security updates: turning on installs unattended-upgrades and writes APT's periodic settings; off keeps it installed.
+with tempfile.TemporaryDirectory() as folder:
+    import subprocess as sp
+    saved = (m.AUTO_UPGRADES, m.capture, m.write_record, m.osinfo, m.subprocess.run, m.systemctl)
+    m.AUTO_UPGRADES = Path(folder) / "20auto-upgrades"
+    state = {"installed": False}
+    installs, records = [], []
+    m.capture = lambda argv, *a, **k: (0, ("install ok installed" if state["installed"] else "")) if argv[0] == "dpkg-query" else \
+        (0, "VALUE='%s'\n" % (m.AUTO_UPGRADES.read_text().split('Unattended-Upgrade "')[1][0] if argv[3] == "APT::Periodic::Unattended-Upgrade" and m.AUTO_UPGRADES.exists() else ""))
+    m.write_record = lambda *a: records.append(a)
+    m.osinfo = lambda: {"id": "ubuntu"}
+    m.systemctl = lambda *a: "active"
+    m.subprocess.run = lambda argv, **k: (installs.append(argv), state.update(installed=True), sp.CompletedProcess(argv, 0, "", ""))[2]
+    on = m.security_updates("enable")
+    assert on["installed"] and on["enabled"] and installs and installs[0][-1] == "unattended-upgrades", (on, installs)
+    assert 'APT::Periodic::Unattended-Upgrade "1";' in m.AUTO_UPGRADES.read_text() and records[-1][0] == "security-updates"
+    off = m.security_updates("disable")
+    assert off["installed"] and not off["enabled"] and len(installs) == 1, "off never removes the package"
+    for bad in ("on", "../x"):
+        try:
+            m.security_updates(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(bad)
+    m.AUTO_UPGRADES, m.capture, m.write_record, m.osinfo, m.subprocess.run, m.systemctl = saved
+print("Automatic security updates: on (installing unattended-upgrades), off, refused actions tests passed.")

@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.16.4"
+VERSION = "0.16.5"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -321,7 +321,7 @@ def status():
                 *([{"name": other["name"], **legacy, "reboot": "May reboot; controlled by that job"}] if other else []),
                 {"name": "APT unattended upgrades", **apt, "reboot": apt_reboot if reboot == "loaded" else "Unknown"},
             ],
-            "rebootRequired": REBOOT_FLAG.exists(), "restartWindow": restart_info(),
+            "rebootRequired": REBOOT_FLAG.exists(), "restartWindow": restart_info(), "securityUpdates": security_updates_info(),
             "releaseTool": bool(shutil.which("do-release-upgrade")), "running": current,
             "preflight": preflight, "history": entries}
 
@@ -379,6 +379,68 @@ RESTART_UNIT = "cockpit-updates-restart"
 UNIT_DIR = Path("/etc/systemd/system")
 RESTART_MARK = "# Managed by Cockpit Updates: restart when needed."
 REBOOT_FLAG = Path("/run/reboot-required")
+
+
+# ---------- Automatic security updates: Ubuntu's unattended-upgrades, turned on or off here ----------
+AUTO_UPGRADES = Path("/etc/apt/apt.conf.d/20auto-upgrades")
+UNATTENDED_LOG = Path("/var/log/unattended-upgrades/unattended-upgrades.log")
+
+
+def apt_setting(name):
+    try:
+        out = capture(["apt-config", "shell", "VALUE", name], 10)[1]
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.search(r"VALUE='([^']*)'", out)
+    return m[1] if m else ""
+
+
+def security_updates_info():
+    """Whether unattended-upgrades installs security updates by itself, and when it last ran."""
+    try:
+        installed = capture(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"], 10)[1].strip() == "install ok installed"
+    except (OSError, subprocess.TimeoutExpired):
+        installed = False
+    enabled = installed and apt_setting("APT::Periodic::Unattended-Upgrade") not in ("", "0")
+    try:
+        last = int(UNATTENDED_LOG.stat().st_mtime) if installed else None
+    except OSError:
+        last = None
+    reboot = re.fullmatch(r"(?i)true|1|yes", apt_setting("Unattended-Upgrade::Automatic-Reboot") or "") is not None
+    return {"installed": installed, "enabled": enabled, "lastRun": last, "reboot": reboot,
+            "rebootTime": apt_setting("Unattended-Upgrade::Automatic-Reboot-Time") if reboot else "",
+            "timer": systemctl("is-active", "apt-daily-upgrade.timer"), "file": str(AUTO_UPGRADES)}
+
+
+def security_updates(action):
+    """Turn unattended-upgrades on (installing it if needed) or off, by writing APT's periodic settings."""
+    if action not in ("enable", "disable"):
+        raise RuntimeError("Invalid action.")
+    if osinfo()["id"] not in ("debian", "ubuntu"):
+        raise RuntimeError("Automatic security updates support Debian and Ubuntu only.")
+    if action == "enable" and not security_updates_info()["installed"]:
+        env = {**ENV, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"}
+        done = subprocess.run(["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "install", "--no-install-recommends", "unattended-upgrades"],
+                              env=env, capture_output=True, text=True, timeout=900)
+        if done.returncode:
+            raise RuntimeError("Couldn't install unattended-upgrades: " + (done.stderr or done.stdout).strip()[-400:])
+    if AUTO_UPGRADES.is_symlink():
+        raise RuntimeError(f"Refusing to change {AUTO_UPGRADES}: it is a symlink.")
+    content = ("// Set by Cockpit Updates (Automatic Updates page).\n"
+               'APT::Periodic::Update-Package-Lists "1";\n'
+               f'APT::Periodic::Unattended-Upgrade "{1 if action == "enable" else 0}";\n')
+    fd, name = tempfile.mkstemp(prefix=".cockpit-updates-", dir=AUTO_UPGRADES.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.chmod(name, 0o644)
+        os.replace(name, AUTO_UPGRADES)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+    write_record("security-updates", "ok", "Automatic security updates turned on: unattended-upgrades installs them every day."
+                 if action == "enable" else "Automatic security updates turned off.")
+    return security_updates_info()
 
 
 def restart_info():
@@ -2257,6 +2319,8 @@ def main(args):
     elif len(args) in (2, 3) and args[0] == "schedule":
         schedule(args[1], args[2] if len(args) == 3 else "")
         print(json.dumps(schedule_info()))
+    elif len(args) == 2 and args[0] == "security-updates" and args[1] in ("enable", "disable"):
+        print(json.dumps(security_updates(args[1])))
     elif len(args) in (2, 3) and args[0] == "restart-window" and args[1] in ("enable", "disable"):
         print(json.dumps(restart_window(args[1], args[2] if len(args) == 3 else "")))
     elif args == ["restart-if-needed"]:

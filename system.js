@@ -48,6 +48,10 @@ const SYS = (() => {
         if (action === "enable" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error("Enter a valid HH:MM time.");
         return run([RUNNER, "schedule", action, ...(action === "enable" ? [time] : [])]);
     };
+    const securityUpdates = action => {
+        if (!["enable", "disable"].includes(action)) throw new Error("Invalid action.");
+        return run([RUNNER, "security-updates", action]).then(out => JSON.parse(out));
+    };
     const restartWindow = (action, time) => {
         if (!["enable", "disable"].includes(action)) throw new Error("Invalid restart window action.");
         if (action === "enable" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error("Enter a valid HH:MM time.");
@@ -200,7 +204,7 @@ print(json.dumps({"plugins": {n: {"path": found[n], "version": version(n, found[
             p.then(out => resolve(JSON.parse(out)), e => reject(new Error((e && e.message) || String(e))));
         });
     }
-    return { restartWindow, notifyStatus, notifySave, notifyTest, status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
+    return { securityUpdates, restartWindow, notifyStatus, notifySave, notifyTest, status, updates, releaseAvailability, githubLatest, githubMain, compareVersions, log, clear, extract,
         PLUGINS, plugins, installAll, INSTALL_ALL, pages, removePage, setPageEnabled,
         listExtracts, downloadUrl, schedule, start, apps, cockpitPackages, webRedirect, scheduledTasks, logsFeed };
 })();

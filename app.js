@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.16.4";
+const VERSION = "0.16.5";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -214,6 +214,29 @@ function scheduleEnable() {
     ], "Save schedule", async () => { await SYS.schedule("enable", time.value); toast("Daily schedule saved."); await refresh() });
 }
 /* Restart when needed: a daily window in which the server restarts, only if updates need it. */
+/* Ubuntu's own automatic security updates (unattended-upgrades), separate from this plugin's daily schedule. */
+function securityUpdatesPanel(d) {
+    const s = d.securityUpdates || { installed: false, enabled: false };
+    const save = async on => {
+        state.busy = true; render();
+        try {
+            await SYS.securityUpdates(on ? "enable" : "disable");
+            toast(on ? "Automatic security updates turned on." : "Automatic security updates turned off.");
+            await refresh();
+        } catch (e) { toast(e.message, true) }
+        finally { state.busy = false; render() }
+    };
+    return panel("Automatic security updates",
+        h("p", {}, s.enabled ? badge("On", "ok") : badge("Off", "warn"),
+            s.enabled && s.lastRun ? h("span", { class: "sub" }, " Last ran ", whenText(s.lastRun)) : null,
+            !s.installed ? h("span", { class: "sub" }, " unattended-upgrades isn't installed; turning this on installs it.") : null),
+        h("p", { class: "help" }, "Ubuntu's unattended-upgrades installs security updates by itself every day, separately from the schedule above, so urgent fixes don't wait for it. ",
+            s.reboot ? `Its own setting restarts the server when needed${s.rebootTime ? ` at ${s.rebootTime}` : ""}.` : "It never restarts the server; the restart window below does that.",
+            ` Settings are written to ${s.file || "/etc/apt/apt.conf.d/20auto-upgrades"}.`),
+        h("div", { class: "row mt" },
+            s.enabled ? button("Turn off", () => void save(false), { disabled: state.busy || d.version !== VERSION })
+                : button("Turn on", () => void save(true), { kind: "primary", disabled: state.busy || d.version !== VERSION || !["debian", "ubuntu"].includes(d.os.id) })));
+}
 function restartPanel(d) {
     const w = d.restartWindow || { enabled: false, time: "" };
     const time = h("input", { type: "time", value: w.time || "04:00", "aria-label": "Restart time" });
@@ -474,6 +497,7 @@ function schedulePage(d) {
                 button(d.schedule.enabled ? "Change schedule" : "Enable schedule", scheduleEnable, { disabled: d.version !== VERSION || !["debian", "ubuntu"].includes(d.os.id) || state.busy || !!d.schedule.error }),
                 d.schedule.enabled ? button("Disable schedule", scheduleDisable, { disabled: d.version !== VERSION || state.busy }) : null),
             h("p", { class: "help" }, "Uses its own /etc/cron.d/cockpit-updates entry. Shared cron and all other update timers are left unchanged. Routine scheduled updates do not intentionally reboot.")),
+        securityUpdatesPanel(d),
         restartPanel(d)];
 }
 /* ---------- Logs: one timeline of changes made here, the system journal, firewall, sign-ins, packages and task runs ---------- */
