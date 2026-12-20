@@ -1,6 +1,6 @@
 "use strict";
 
-const VERSION = "0.16.6";
+const VERSION = "0.16.7";
 const VERSION_LABEL = VERSION;
 function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -379,7 +379,7 @@ function overview(d) {
         h("div", { class: "ov-cols" },
             panel("Recent activity", recent.length ? h("table", { class: "grid" }, h("tbody", {}, recent.map(x => h("tr", {},
                 h("td", {}, h("div", { class: "name" }, ACTION_NAMES[x.action] || x.action), h("div", { class: "sub" }, x.user ? `by ${x.user}` : "")),
-                h("td", { class: "nowrap sub" }, x.started ? new Date(x.started * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""),
+                h("td", { class: "nowrap sub" }, toSeconds(x.started) ? whenText(x.started) : ""),
                 h("td", {}, badge(x.status === "ok" ? "Succeeded" : x.status === "running" ? "Running" : "Failed", x.status === "ok" ? "ok" : x.status === "running" ? "" : "bad"))))))
                 : h("p", { class: "help" }, "Nothing has run yet."),
                 h("p", {}, button("Open Logs", go("logs")))),
@@ -693,7 +693,18 @@ function zoneDay(date, timeZone) {
         .formatToParts(date).map(x => [x.type, x.value]));
     return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day));
 }
-const whenText = seconds => {
+/* Times arrive as Unix seconds or as ISO 8601 text (the activity history saves its start and finish
+   times as text); both become seconds here, and anything unreadable becomes null. */
+const toSeconds = value => {
+    if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
+    if (typeof value === "string" && value) {
+        const ms = /^\d+(\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value);
+        return Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+    }
+    return null;
+};
+const whenText = value => {
+    const seconds = toSeconds(value);
     if (!seconds) return "—";
     const timeZone = serverZone(), date = new Date(seconds * 1000), today = new Date();
     const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone });
