@@ -173,4 +173,51 @@ with tempfile.TemporaryDirectory() as folder:
     n.watch()
     assert [t for t, _, _ in sent] == [f"Update available: Network v1.7.0 on {n.host()}"], sent
     assert n.newer("1.10.0", "1.9.9") and not n.newer("1.4.0", "1.4.0")
+
+    # The settings file holds the token: it is never readable by other accounts, not even while it is written,
+    # whatever the umask; a readable copy left by earlier versions is removed.
+    stale = n.CONFIG.with_name(n.CONFIG.name + ".new")
+    stale.write_text(json.dumps({"token": "tk_old"}))
+    stale.chmod(0o644)
+    seen_modes = []  # each file's mode once its content is written: just before it is set to the final mode
+    real_chmod = n.os.chmod
+    def watching_chmod(target, mode, *a, **kw):
+        seen_modes.append(os.stat(target).st_mode & 0o777)
+        return real_chmod(target, mode, *a, **kw)
+    n.os.chmod = watching_chmod
+    old_umask = os.umask(0)
+    try:
+        n.save({"enabled": True, "url": "https://ntfy.example/alerts", "token": "tk_new"}, "tester")
+    finally:
+        os.umask(old_umask)
+        n.os.chmod = real_chmod
+    assert seen_modes and all(m == 0o600 for m in seen_modes), [oct(m) for m in seen_modes]
+    assert oct(n.CONFIG.stat().st_mode & 0o777) == "0o600" and oct(n.STATE.stat().st_mode & 0o777) == "0o600"
+    assert not stale.exists() and not list(n.CONFIG.parent.glob(f".{n.CONFIG.name}.*")), list(n.CONFIG.parent.iterdir())
+    assert n.settings()["token"] == "tk_new"
+
+    # The token goes only to the configured host: a redirect elsewhere drops it, one on the same host keeps it.
+    import urllib.request
+    def redirected(to):
+        req = urllib.request.Request("https://ntfy.example/alerts", data=b"x", headers={"Authorization": "Bearer tk_new"}, method="POST")
+        return n.HTTPSOnly().redirect_request(req, None, 302, "Found", {}, to)
+    assert redirected("https://elsewhere.example/x").get_header("Authorization") is None
+    assert redirected("https://ntfy.example/other").get_header("Authorization") == "Bearer tk_new"
+    try:
+        redirected("http://ntfy.example/x")
+        raise AssertionError("followed a redirect to plain HTTP")
+    except RuntimeError:
+        pass
 print("Notifications: settings, private token, takeover of task alerts, per-event sending, and watch (journal failures, failed updates, storage problems, firewall off, overdue backups, disk space, restart needed, expiring certificates, plugin updates, each once) tests passed.")
+
+# Run as a program with a loose umask (0), the watch units it writes as root are not writable by other accounts.
+with tempfile.TemporaryDirectory() as folder:
+    request = json.dumps({"enabled": True, "url": "https://ntfy.example/alerts", "token": "tk_x"})
+    done = subprocess.run([sys.executable, "-I", str(repo / "cockpit-notify"), "save"], input=request, capture_output=True, text=True,
+                          env={"PATH": os.environ["PATH"], "COCKPIT_NOTIFY_ROOT": folder}, preexec_fn=lambda: os.umask(0))
+    assert done.returncode == 0, done.stderr
+    for unit in ("cockpit-notify-watch.service", "cockpit-notify-watch.timer"):
+        mode = (Path(folder) / "etc/systemd/system" / unit).stat().st_mode & 0o777
+        assert mode == 0o644, (unit, oct(mode))
+    assert (Path(folder) / "etc/cockpit-updates/notify.json").stat().st_mode & 0o777 == 0o600
+print("Notifications: units and settings written with a safe umask: tests passed.")

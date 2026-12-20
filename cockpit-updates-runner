@@ -32,7 +32,7 @@ RUN = Path("/run/cockpit-updates")
 CRON = Path("/etc/cron.d/cockpit-updates")
 OTHER_PATCHER = Path("/etc/cockpit-updates/other-patcher.json")
 RUNNER = "/usr/local/sbin/cockpit-updates-runner"
-VERSION = "0.16.1"
+VERSION = "0.16.2"
 WEB_UNIT = "cockpit-settings-web-redirect.service"
 WEB_PATH = Path("/etc/systemd/system") / WEB_UNIT
 WEB_TABLE = "cockpit_settings_web"
@@ -2275,6 +2275,7 @@ def main(args):
         raise RuntimeError("Invalid operation.")
 
 if __name__ == "__main__":
+    os.umask(0o022)  # unit files, cron files and logs it writes as root are never writable by other accounts
     try:
         main(sys.argv[1:])
     except Exception as exc:

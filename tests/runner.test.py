@@ -454,3 +454,15 @@ try:
 except RuntimeError as e:
     assert "unexpected version" in str(e)
 print("Apps: OpenCode release lookup (tag version, baseline build, no armhf) tests passed.")
+
+# Run as a program with a loose umask (0), the helper first sets 022, so what it writes as root (unit files, cron
+# files, logs) is never writable by other accounts. An unknown operation changes nothing.
+import subprocess
+probe = ("import os, runpy, sys\n"
+         "sys.argv = ['cockpit-updates-runner', 'no-such-operation']\n"
+         "try:\n    runpy.run_path(%r, run_name='__main__')\n"
+         "except SystemExit:\n    pass\n"
+         "print(oct(os.umask(0)))\n") % str(Path(__file__).resolve().parents[1] / "cockpit-updates-runner")
+done = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, preexec_fn=lambda: os.umask(0))
+assert done.stdout.strip() == "0o22" and ("Invalid operation" in done.stderr or "Administrative access" in done.stderr), (done.stdout, done.stderr)
+print("Helper umask test passed.")

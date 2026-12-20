@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -92,11 +93,19 @@ def read_json(path, default):
 
 
 def write_private(path, data, mode=0o600):
+    """Replace path atomically. The new file is private from the moment it is made (mkstemp creates it 0600 with a
+    random name), so the token is never readable by other accounts, even for a moment or under a loose umask."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    tmp = path.with_name(path.name + ".new")
-    tmp.write_text(json.dumps(data))
-    tmp.chmod(mode)
-    tmp.replace(path)
+    path.with_name(path.name + ".new").unlink(missing_ok=True)  # left by earlier versions, which wrote it readable first
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data))
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
 
 
 def settings():
@@ -122,7 +131,11 @@ class HTTPSOnly(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, url):
         if urllib.parse.urlparse(url).scheme != "https":
             raise RuntimeError("Refusing a non-HTTPS redirect.")
-        return super().redirect_request(req, fp, code, msg, headers, url)
+        new = super().redirect_request(req, fp, code, msg, headers, url)
+        # The access token is for the configured service only: never forwarded to another host.
+        if new is not None and urllib.parse.urlparse(url).hostname != urllib.parse.urlparse(req.full_url).hostname:
+            new.remove_header("Authorization")
+        return new
 
 
 def post(s, title, message, level="error"):
@@ -604,6 +617,7 @@ def main(args):
 
 
 if __name__ == "__main__":
+    os.umask(0o022)  # the watch units it writes as root are never writable by other accounts
     if os.geteuid() != 0 and str(ROOT) == "/":
         print("cockpit-notify must run as root.", file=sys.stderr)
         sys.exit(1)

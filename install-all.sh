@@ -19,6 +19,9 @@
 # instead (no release checksum exists for that); releases are used again once published.
 # shellcheck disable=SC2329  # do_* and the helpers they use are called through "$step"
 set -eu
+# Whatever umask it was started with: files root downloads, unpacks and then installs or runs must never be
+# writable by other accounts in between.
+umask 022
 
 OWNER="rzv1dk"
 ALL="media-manager storage-console cloud-sync webhooks scheduled-tasks network updates"
