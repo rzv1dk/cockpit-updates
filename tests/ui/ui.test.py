@@ -23,7 +23,8 @@ window.ranCommands = [];
 const STATUS = {version: "%s", os: {id: "ubuntu", version: "24.04", name: "Ubuntu 24.04 LTS", host: "server1"},
     cron: "active", cronEnabled: "enabled", schedule: {enabled: true, time: "02:30"}, running: null, releaseTool: true,
     preflight: null, history: [
-        {id: "20261213T020000Z-aaaaaaaa", action: "scheduled", status: "ok", started: 1765591200, finished: 1765591260, user: "tester"},
+        // The runner saves start and finish times as ISO text.
+        {id: "20261213T020000Z-aaaaaaaa", action: "scheduled", status: "ok", started: "2025-12-13T02:00:00+00:00", finished: "2025-12-13T02:01:00+00:00", user: "tester"},
         {id: "20261212T101059Z-bbbbbbbb", action: "Plugins: install or update all", status: "error", started: 1765534259, finished: 1765534300, user: "tester"}],
     timers: [{name: "Settings daily updates", state: "active", next: "Mon 2026-12-14 02:30"}], rebootRequired: true, restartWindow: {enabled: false, time: ""},
     securityUpdates: {installed: false, enabled: false, lastRun: null, reboot: false, rebootTime: "", timer: "active", file: "/etc/apt/apt.conf.d/20auto-upgrades"}};
@@ -270,6 +271,9 @@ with tempfile.TemporaryDirectory() as folder:
         # The Overview still summarises tasks, from Scheduled Tasks' helper.
         page.goto(f"{base}?n=32#/overview")
         page.wait_for_selector(".panel:has-text('Scheduled tasks') >> text=1 failed", timeout=10000)
+        # Recent activity shows readable times, from ISO text and from seconds alike.
+        activity = page.locator(".panel:has-text('Recent activity')").inner_text()
+        assert "Invalid Date" not in activity and activity.count("Dec") == 2 and "02:00" in activity, activity
         # Its own version, checked against GitHub: up to date here, so there is no Update now.
         page.wait_for_selector(f".pu >> text=Up to date (v{VERSION})", timeout=10000)
         assert page.locator(".pu button:text-is('Update now')").count() == 0
