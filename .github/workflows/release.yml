@@ -111,5 +111,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" build/*.tar.gz build/install.sh build/SHA256SUMS \
-            --title "Settings $GITHUB_REF_NAME" --generate-notes \
+            --title "Updates $GITHUB_REF_NAME" --generate-notes \
             --notes "Automated tests passed. Distribution release upgrades are not tested end to end: Ubuntu release upgrades can remove packages, interrupt services or reboot, so take a backup first. Debian distribution upgrades remain guided only."
