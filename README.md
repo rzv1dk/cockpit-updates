@@ -117,7 +117,7 @@ The tests are in `tests/`. `python3 tests/runner.test.py` and `node tests/settin
 
 `sudo python3 tests/install-all.test.py` runs `install-all.sh` against local test releases with a temporary account, including checksum, archive and planted-link refusals. `sudo python3 tests/pages.test.py` lists and removes Cockpit pages for real, including two tiny test packages it installs and removes with dpkg and apt. Both must run as root in a disposable environment.
 
-GitHub Actions runs all of them on every push to `main` and on pull requests; a release is built only from a version tag.
+GitHub Actions runs all of them on every push to `main` and on pull requests; a release is built when a push to `main` raises `VERSION` to a version with no tag yet (the workflow creates the `vX.Y.Z` tag itself), or from a version tag pushed by hand.
 
 ## Verifying a release
 
